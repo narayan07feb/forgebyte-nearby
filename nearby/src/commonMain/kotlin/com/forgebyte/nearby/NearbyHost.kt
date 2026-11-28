@@ -103,7 +103,8 @@ public class NearbyHost<S, M, V>(
      * throws [CancellationException]. A cancel that lands after its last step cannot be seen, so the room may be open
      * although the caller was cancelled: after a cancelled open(), call [leave] to be sure the server is stopped. A [leave]
      * during open() waits for it and then closes the room. A first open() after [leave] binds nothing and throws
-     * [CancellationException]; any later open() throws [IllegalStateException].
+     * [CancellationException]; any later open() throws [IllegalStateException]. An open() cancelled while it still waits
+     * for a [leave] has not run, so it does not count as the first.
      */
     public suspend fun open(port: Int = 0, bindHost: String = "0.0.0.0"): Int {
         return lifeLock.withLock { openLocked(port, bindHost) }
@@ -238,7 +239,7 @@ public class NearbyHost<S, M, V>(
         try {
             // Waits for an open() still running; one after this binds nothing. Left and closed in one step, with no due
             // game work first: no bot move or deadline runs after the host left, and a game call cannot keep it open.
-            lifeLock.withLock { left = true; act { closeNow() } }
+            lifeLock.withLock { act { left = true; closeNow() } }
             beforeHostLeave()
             jobs.forEach { it.cancel() }
             trace("host: leave: room closed sent (${t0.elapsedNow()})")

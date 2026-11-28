@@ -499,6 +499,7 @@ class RoomTest {
         paced.room.addBot()
         paced.room.start(seed = 9)
         paced.room.hostMove(FakeMove(paced.room.state!!.hands[0].first()))
+        assertEquals(1_000L, paced.room.nextWakeAt, "the bot's move is planned")
         paced.now = 1_000 // the bot's move is due now
         fail = true
         paced.room.closeNow() // what NearbyHost.leave() calls

@@ -45,7 +45,7 @@ class ClientLifecycleTest {
         val saved = store.load() ?: error("no seat saved on the Welcome")
         assertTrue(withTimeoutOrNull(10.seconds) { job.cancelAndJoin() } != null, "the teardown finished")
         val lobby = withTimeoutOrNull(10.seconds) { host.lobby.first { it.seats.size == 2 && !it.seats[1].connected } }
-        assertEquals(listOf("Host", "Asha"), lobby?.seats?.map { it.name }, "the host saw the link drop and kept the seat: no Leave")
+        assertEquals(listOf("Host", "Asha"), lobby?.seats?.map { it.name }, "the host saw the link drop and kept the seat")
         assertEquals(saved, store.load(), "the seat stays for resume()")
         assertTrue(withTimeoutOrNull(5.seconds) { c.httpClosed.join() } != null, "the HTTP client is closed")
     }
