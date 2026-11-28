@@ -102,7 +102,8 @@ public class NearbyHost<S, M, V>(
      * Call it once. A cancel that open() sees while it sets up stops the server and the room's timer again, and open()
      * throws [CancellationException]. A cancel that lands after its last step cannot be seen, so the room may be open
      * although the caller was cancelled: after a cancelled open(), call [leave] to be sure the server is stopped. A [leave]
-     * during open() waits for it and then closes the room; after [leave] it binds nothing and throws [CancellationException].
+     * during open() waits for it and then closes the room. A first open() after [leave] binds nothing and throws
+     * [CancellationException]; any later open() throws [IllegalStateException].
      */
     public suspend fun open(port: Int = 0, bindHost: String = "0.0.0.0"): Int {
         return lifeLock.withLock { openLocked(port, bindHost) }

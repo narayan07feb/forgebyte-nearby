@@ -372,9 +372,9 @@ public class NearbyClient<M, V>(
     /**
      * Gives the seat up: tells the host and closes the link; the client then ends [EndReason.Left] and clears its saved
      * seat. Known limit: while the link is down (Reconnecting), the host cannot be told, and a reconnect already under
-     * way can still take the seat back. To leave for sure while offline, call this and then cancel the Job that [join],
-     * [requestJoin] or [resume] returned; the host frees the seat after its reconnect window, and the app clears its
-     * saved seat itself.
+     * way can still take the seat back. While offline, call this and then cancel the Job that [join], [requestJoin] or
+     * [resume] returned: that stops this client's reconnect attempts. The host still keeps the seat for its reconnect
+     * window (in a running game a bot may then play it), so the app also clears its saved seat itself.
      */
     public suspend fun leave() {
         leaving = true
