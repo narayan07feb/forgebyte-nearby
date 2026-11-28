@@ -56,13 +56,15 @@ class ClientLifecycleTest {
         val job = client(store).joinedVia(host.open(bindHost = LOOPBACK))
         val saved = store.load() ?: error("no seat saved on the Welcome")
         // The last line before the clear: a cancel here meets no suspension point, so only the check stops the clear.
-        traceSink = { if (it.startsWith("joiner: ended")) job.cancel() }
+        var hookRan = false
+        traceSink = { if (it == "joiner: ended ${EndReason.Kicked}") { hookRan = true; job.cancel() } }
         try {
             host.kick(1)
             assertTrue(withTimeoutOrNull(10.seconds) { job.join() } != null, "the join Job ended")
         } finally {
             traceSink = null
         }
+        assertTrue(hookRan, "the cancel landed at the kick's end, just before the clear")
         assertEquals(saved, store.load(), "a cancelled client keeps its seat")
     }
 

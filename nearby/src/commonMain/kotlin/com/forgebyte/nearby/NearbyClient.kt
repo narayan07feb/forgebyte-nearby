@@ -65,8 +65,9 @@ public sealed interface EndReason {
  * To end the client without leaving the seat (the app's screen or process goes away), cancel the Job that [join],
  * [requestJoin] or [resume] returned while it still connects, plays or reconnects: no Leave message is sent (the socket
  * just closes), the host keeps the seat for its reconnect window, and the saved seat stays in the [SeatStore] for a later
- * [resume] on a new client (the cancelled client's HTTP client is closed). A cancel that lands before the client
- * clears its seat at the end (after a kick, a refusal or a leave) still keeps it. To give the seat up, call [leave].
+ * [resume] on a new client (the cancelled client's HTTP client is closed). At the end (after a kick, a refusal or a
+ * leave) the client checks for a cancel once, just before it clears the saved seat: a cancel seen there keeps the seat;
+ * one from another thread after that check can still clear it. To give the seat up, call [leave].
  */
 public class NearbyClient<M, V>(
     private val gameId: String,
