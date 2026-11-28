@@ -63,8 +63,9 @@ public sealed interface EndReason {
  * A joiner's side of a room. Call [join] once; [status], [lobby] and [view] follow the room from then on.
  *
  * To end the client without leaving the seat (the app's screen or process goes away), cancel the Job that [join],
- * [requestJoin] or [resume] returned: no Leave message is sent (the socket just closes), the host keeps the seat for its
- * reconnect window, and the saved seat stays in the [SeatStore] for a later [resume]. To give the seat up, call [leave].
+ * [requestJoin] or [resume] returned while it still connects, plays or reconnects: no Leave message is sent (the socket
+ * just closes), the host keeps the seat for its reconnect window, and the saved seat stays in the [SeatStore] for a later
+ * [resume]. To give the seat up, call [leave].
  */
 public class NearbyClient<M, V>(
     private val gameId: String,

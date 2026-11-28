@@ -65,7 +65,7 @@ public class NearbyHost<S, M, V>(
     private var left = false
     private var opened = false
     internal var afterServerStart: suspend (port: Int) -> Unit = {} // tests stop open() here, after the server started
-    internal var beforeHostLeave: () -> Unit = {} // tests throw here, like a game callback in hostLeave()
+    internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
 
@@ -234,11 +234,12 @@ public class NearbyHost<S, M, V>(
     }
 
     private suspend fun leaveNow() {
-        lifeLock.withLock { left = true } // waits for an open() still running; one after this binds nothing
         val t0 = TimeSource.Monotonic.markNow()
         try {
+            // Waits for an open() still running; one after this binds nothing. Left and closed in one step, with no due
+            // game work first: no bot move or deadline runs after the host left, and a game call cannot keep it open.
+            lifeLock.withLock { left = true; act { closeNow() } }
             beforeHostLeave()
-            act { closeNow() } // no due game work first: a game call that throws cannot keep the room open
             jobs.forEach { it.cancel() }
             trace("host: leave: room closed sent (${t0.elapsedNow()})")
             // Let every socket send "room closed" before the server goes, or joiners would take it for a drop.
@@ -246,7 +247,7 @@ public class NearbyHost<S, M, V>(
             val flushed = withTimeoutOrNull(FLUSH) { pending.joinAll() } != null
             trace("host: leave: ${pending.size} writers ${if (flushed) "flushed" else "NOT flushed"} (${t0.elapsedNow()})")
         } finally {
-            // Also when a game callback in hostLeave() throws: once left, the timer and the server stop.
+            // Also when a step above throws: once left, the timer and the server stop.
             jobs.forEach { it.cancel() }
             stopServer?.invoke()
             trace("host: leave: server stopped (${t0.elapsedNow()})")

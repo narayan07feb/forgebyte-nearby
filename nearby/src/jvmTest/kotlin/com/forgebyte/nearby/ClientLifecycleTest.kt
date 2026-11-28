@@ -43,7 +43,7 @@ class ClientLifecycleTest {
         val c = client(store)
         val job = c.joinedVia(host.open(bindHost = LOOPBACK))
         val saved = store.load() ?: error("no seat saved on the Welcome")
-        job.cancelAndJoin()
+        assertTrue(withTimeoutOrNull(10.seconds) { job.cancelAndJoin() } != null, "the teardown finished")
         val lobby = withTimeoutOrNull(10.seconds) { host.lobby.first { it.seats.size == 2 && !it.seats[1].connected } }
         assertEquals(listOf("Host", "Asha"), lobby?.seats?.map { it.name }, "the host saw the link drop and kept the seat: no Leave")
         assertEquals(saved, store.load(), "the seat stays for resume()")
