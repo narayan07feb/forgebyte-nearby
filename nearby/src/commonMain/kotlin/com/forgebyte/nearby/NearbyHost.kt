@@ -14,6 +14,7 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,6 +57,11 @@ public class NearbyHost<S, M, V>(
     private var nextConn = 0
     private val jobs = mutableListOf<Job>()
     private var stopServer: (suspend () -> Unit)? = null
+    /** open() runs whole under this lock and leave() marks the room left under it: a leave waits for an open. */
+    private val lifeLock = Mutex()
+    private var left = false
+    internal var afterServerStart: suspend () -> Unit = {} // tests stop open() here, after the server started
+    internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
 
@@ -88,8 +94,17 @@ public class NearbyHost<S, M, V>(
      * Starts the server on [port] (0 picks a free one) and returns the port it listens on. [bindHost] is the address
      * to listen on: all interfaces by default (joiners on the Wi-Fi); tests use "127.0.0.1" so a port held on loopback
      * by another program on a Mac cannot answer instead of us (seen 2026-11-03: a JetBrains process answered 404).
+     *
+     * Do not cancel open(): a cancel while the server starts can leave it listening where [leave] cannot stop it.
+     * Let open() return, then call [leave]. A [leave] during open() waits for it and then closes the room; after
+     * [leave], open() binds nothing and throws [CancellationException].
      */
     public suspend fun open(port: Int = 0, bindHost: String = "0.0.0.0"): Int {
+        return lifeLock.withLock { openLocked(port, bindHost) }
+    }
+
+    private suspend fun openLocked(port: Int, bindHost: String): Int {
+        if (left) throw CancellationException("the room was left before it opened")
         hostKey = HostKey.create() // new for this room, kept only in memory
         val server = embeddedServer(CIO, port = port, host = bindHost) {
             install(WebSockets) {
@@ -100,6 +115,7 @@ public class NearbyHost<S, M, V>(
             routing { webSocket(WS_PATH) { serve(this) } }
         }
         server.startSuspend(wait = false)
+        afterServerStart()
         stopServer = { server.stopSuspend(500, 1_000) }
         // Wake exactly when the room next has something due (a paced bot move, a turn deadline), at least every second,
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
@@ -194,17 +210,32 @@ public class NearbyHost<S, M, V>(
 
     /** Ends the room for everyone, then stops the server. */
     public suspend fun leave() {
-        val t0 = TimeSource.Monotonic.markNow()
-        act { hostLeave() }
-        jobs.forEach { it.cancel() }
-        trace("host: leave: room closed sent (${t0.elapsedNow()})")
-        // Let every socket send "room closed" before the server goes, or joiners would take it for a drop.
-        val pending = lock.withLock { writers.toList() }
-        val flushed = withTimeoutOrNull(FLUSH) { pending.joinAll() } != null
-        trace("host: leave: ${pending.size} writers ${if (flushed) "flushed" else "NOT flushed"} (${t0.elapsedNow()})")
-        stopServer?.invoke()
-        trace("host: leave: server stopped (${t0.elapsedNow()})")
+        withContext(NonCancellable) { leaveNow() } // a cancelled caller still gets the whole close
     }
+
+    private suspend fun leaveNow() {
+        val t0 = TimeSource.Monotonic.markNow()
+        try {
+            // Waits for an open() still running; one after this binds nothing. Left and closed in one step, with no due
+            // game work first: no bot move or deadline runs after the host left, and a game call cannot keep it open.
+            lifeLock.withLock { act { left = true; closeNow() } }
+            beforeHostLeave()
+            jobs.forEach { it.cancel() }
+            trace("host: leave: room closed sent (${t0.elapsedNow()})")
+            // Let every socket send "room closed" before the server goes, or joiners would take it for a drop.
+            val pending = lock.withLock { writers.toList() }
+            val flushed = withTimeoutOrNull(FLUSH) { pending.joinAll() } != null
+            trace("host: leave: ${pending.size} writers ${if (flushed) "flushed" else "NOT flushed"} (${t0.elapsedNow()})")
+        } finally {
+            // Also when a step above throws: once left, the timer and the server stop.
+            jobs.forEach { it.cancel() }
+            stopServer?.invoke()
+            trace("host: leave: server stopped (${t0.elapsedNow()})")
+        }
+    }
+
+    /** Test hook: true when the room's timer was started and every job of the room has finished. */
+    internal fun jobsDoneForTest(): Boolean = jobs.isNotEmpty() && jobs.all { it.isCompleted }
 
     private suspend fun serve(session: DefaultWebSocketServerSession) {
         val key = hostKey ?: return

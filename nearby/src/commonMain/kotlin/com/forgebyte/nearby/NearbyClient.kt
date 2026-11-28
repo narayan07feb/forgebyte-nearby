@@ -59,7 +59,16 @@ public sealed interface EndReason {
     public data object HostKeyMismatch : EndReason
 }
 
-/** A joiner's side of a room. Call [join] once; [status], [lobby] and [view] follow the room from then on. */
+/**
+ * A joiner's side of a room. Call [join] once; [status], [lobby] and [view] follow the room from then on.
+ *
+ * To end the client without leaving the seat (the app's screen or process goes away), cancel the Job that [join],
+ * [requestJoin] or [resume] returned while it still connects, plays or reconnects: no Leave message is sent (the socket
+ * just closes), the host keeps the seat for its reconnect window, and the saved seat stays in the [SeatStore] for a later
+ * [resume] on a new client (the cancelled client's HTTP client is closed). At the end (after a kick, a refusal or a
+ * leave) the client checks for a cancel once, just before it clears the saved seat: a cancel seen there keeps the seat;
+ * one from another thread after that check can still clear it. To give the seat up, call [leave].
+ */
 public class NearbyClient<M, V>(
     private val gameId: String,
     private val gameVersion: Int,
@@ -82,6 +91,10 @@ public class NearbyClient<M, V>(
             maxFrameSize = 256L * 1024
         }
     }
+
+    /** Completes when the HTTP client is closed; tests check teardown with it. */
+    internal val httpClosed: Job get() = http.coroutineContext[Job]!!
+
     /** The open connection and its encryption; null while disconnected. */
     private class Link(val socket: DefaultClientWebSocketSession, val secure: SecureSession)
 
@@ -141,7 +154,8 @@ public class NearbyClient<M, V>(
      */
     public fun requestJoin(code: ShortCode, name: String): Job {
         val host = myAddresses().firstNotNullOfOrNull(code::hostOn)
-            ?: return scope.launch { _status.value = ClientStatus.Ended(EndReason.Unreachable); http.close() }
+            ?: return scope.launch { _status.value = ClientStatus.Ended(EndReason.Unreachable) }
+                .also { job -> job.invokeOnCompletion { http.close() } }
         return connect(host, code.port, secret = null, fingerprint = null, name)
     }
 
@@ -295,6 +309,7 @@ public class NearbyClient<M, V>(
             }
             end?.let {
                 trace("joiner: ended $it")
+                currentCoroutineContext().ensureActive() // a cancel up to here keeps the saved seat (class KDoc)
                 // The seat is gone for good after a refusal, a kick or a leave. After Unreachable the host may still hold it
                 // (a bot plays it), so the token stays for a later resume (ceo, 16 Nov 2026). A join without a seat keeps it.
                 if (token != null && it != EndReason.Unreachable) seatStore.clear()
@@ -305,7 +320,7 @@ public class NearbyClient<M, V>(
             _status.value = if (token == null) ClientStatus.Connecting else ClientStatus.Reconnecting
             delay(1_000)
         }
-    }
+    }.also { job -> job.invokeOnCompletion { http.close() } } // also when the app cancels it (see the class KDoc)
 
     /**
      * Runs one connect attempt, and cancels it when [left] runs out before [done] (the key exchange is through). A port
@@ -358,6 +373,13 @@ public class NearbyClient<M, V>(
     public suspend fun move(move: M, seenSeq: Int = lastSeq): Boolean =
         send(ClientMsg.Move(NearbyProtocol.json.encodeToJsonElement(moveSerializer, move), seenSeq))
 
+    /**
+     * Gives the seat up: tells the host and closes the link; the client then ends [EndReason.Left] and clears its saved
+     * seat. Known limit: while the link is down (Reconnecting), the host cannot be told, and a reconnect already under
+     * way can still take the seat back. While offline, call this and then cancel the Job that [join], [requestJoin] or
+     * [resume] returned: that stops this client's reconnect attempts. The host still keeps the seat for its reconnect
+     * window (in a running game a bot may then play it), so the app also clears its saved seat itself.
+     */
     public suspend fun leave() {
         leaving = true
         send(ClientMsg.Leave)

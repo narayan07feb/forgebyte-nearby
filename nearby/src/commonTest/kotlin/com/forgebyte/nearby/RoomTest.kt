@@ -489,6 +489,24 @@ class RoomTest {
     }
 
     @Test
+    fun givenADueBotMoveWhoseGameCallThrows_whenTheRoomIsClosedNow_thenItCloses() {
+        var fail = false
+        val game = object : FakeGame() {
+            override fun botMove(state: FakeState, seat: Int) = if (fail) error("game bug") else super.botMove(state, seat)
+            override fun apply(state: FakeState, seat: Int, move: FakeMove) = if (fail) error("game bug") else super.apply(state, seat, move)
+        }
+        val paced = Harness(game, Harness.config(botDelayMs = 1_000))
+        paced.room.addBot()
+        paced.room.start(seed = 9)
+        paced.room.hostMove(FakeMove(paced.room.state!!.hands[0].first()))
+        assertEquals(1_000L, paced.room.nextWakeAt, "the bot's move is planned")
+        paced.now = 1_000 // the bot's move is due now
+        fail = true
+        paced.room.closeNow() // what NearbyHost.leave() calls
+        assertEquals(Phase.CLOSED, paced.room.phase)
+    }
+
+    @Test
     fun givenLobby_whenHostLeaves_thenDroppedSeatsAreNotSentAnything() {
         h.hello("a"); h.hello("b")
         room.onDisconnect("b")
