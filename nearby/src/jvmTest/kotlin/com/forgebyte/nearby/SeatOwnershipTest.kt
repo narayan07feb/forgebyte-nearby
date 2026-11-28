@@ -1,15 +1,19 @@
 package com.forgebyte.nearby
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -35,7 +39,7 @@ class SeatOwnershipTest {
 
     /** Forwards to the host; while [closed] it takes each new connection and closes it at once (host unreachable). */
     private class Relay(target: Int) {
-        private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        private val server = ServerSocket(0, 50, InetAddress.getByName(LOOPBACK)) // IPv4, as the host binds
         val port: Int = server.localPort
         @Volatile var closed = false
         private val sockets = java.util.Collections.synchronizedList(mutableListOf<Socket>())
@@ -45,7 +49,7 @@ class SeatOwnershipTest {
                 while (true) {
                     val joiner = runCatching { server.accept() }.getOrNull() ?: break
                     if (closed) { runCatching { joiner.close() }; continue }
-                    val toHost = Socket(InetAddress.getLoopbackAddress(), target)
+                    val toHost = Socket(LOOPBACK, target)
                     sockets += listOf(joiner, toHost)
                     pump(joiner, toHost)
                     pump(toHost, joiner)
@@ -92,6 +96,97 @@ class SeatOwnershipTest {
         override fun load(): SavedSeat? { onLoad(); return inner.load() }
         override fun save(seat: SavedSeat) = inner.save(seat)
         override fun clear() = inner.clear()
+    }
+
+    /** A store whose next [load] reads, then waits after [entered] until [release]: the owner check of a slow disk. */
+    private class SlowReadStore : SeatStore {
+        private val inner = InMemorySeatStore()
+        @Volatile var pauseAfterRead = false
+        @Volatile var failLoad = false
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        override fun load(): SavedSeat? {
+            if (failLoad) error("disk read failed")
+            val seat = inner.load()
+            if (pauseAfterRead) { pauseAfterRead = false; entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            return seat
+        }
+        override fun save(seat: SavedSeat) = inner.save(seat)
+        override fun clear() = inner.clear()
+    }
+
+    @Test
+    fun givenAnOldClientChecksItsSeat_whenANewClientsWelcomeArrives_thenTheNewSeatIsSavedAfterTheClear() = runBlocking<Unit> {
+        val store = SlowReadStore()
+        val port = host.open(bindHost = LOOPBACK)
+        val old = client(store)
+        old.joinedVia(port)
+        store.pauseAfterRead = true // the old client's end check reads its own seat, then waits
+        host.kick(1)
+        assertTrue(store.entered.await(10, TimeUnit.SECONDS), "the old client's owner check started")
+        val welcomed = CompletableDeferred<Unit>()
+        traceSink = { if (it.startsWith("joiner: welcome")) welcomed.complete(Unit) }
+        try {
+            val fresh = client(store)
+            fresh.join(JoinCode(LOOPBACK, port, Harness.SECRET, host.fingerprint!!), "Bea")
+            assertTrue(withTimeoutOrNull(10.seconds) { welcomed.await() } != null, "the new client read its Welcome")
+            delay(300) // without one lock for all clients, the new save lands here, before the old clear
+            store.release.countDown()
+            assertEquals(ClientStatus.Ended(EndReason.Kicked), old.ended())
+            assertEquals(ClientStatus.Connected, withTimeoutOrNull(10.seconds) { fresh.status.first { it == ClientStatus.Connected } })
+        } finally {
+            traceSink = null
+            store.release.countDown()
+        }
+        assertEquals("Bea", store.load()?.name, "the new client's seat is in the store: ${store.load()}")
+    }
+
+    @Test
+    fun givenAWelcomeWaitsForTheStoreLock_whenTheAppCancelsTheNewClient_thenItsSeatIsStillSaved() = runBlocking<Unit> {
+        val store = SlowReadStore()
+        val port = host.open(bindHost = LOOPBACK)
+        val old = client(store)
+        old.joinedVia(port)
+        store.pauseAfterRead = true // the old client holds the store lock in its end check
+        host.kick(1)
+        assertTrue(store.entered.await(10, TimeUnit.SECONDS), "the old client's owner check started")
+        val welcomed = CompletableDeferred<Unit>()
+        traceSink = { if (it.startsWith("joiner: welcome")) welcomed.complete(Unit) }
+        try {
+            val job = client(store).join(JoinCode(LOOPBACK, port, Harness.SECRET, host.fingerprint!!), "Bea")
+            assertTrue(withTimeoutOrNull(10.seconds) { welcomed.await() } != null, "the new client read its Welcome")
+            delay(300) // now waiting for the lock
+            job.cancel()
+            store.release.countDown()
+            assertTrue(withTimeoutOrNull(10.seconds) { job.join() } != null, "the cancelled client ended")
+            assertEquals(ClientStatus.Ended(EndReason.Kicked), old.ended())
+        } finally {
+            traceSink = null
+            store.release.countDown()
+        }
+        assertEquals("Bea", store.load()?.name, "the Welcome's save finished: ${store.load()}")
+    }
+
+    @Test
+    fun givenTheStoreFailsToLoad_whenTheLinkDrops_thenTheClientStillReconnects() = runBlocking<Unit> {
+        val store = SlowReadStore()
+        val relay = Relay(host.open(bindHost = LOOPBACK)).also { relays += it }
+        val c = client(store)
+        c.joinedVia(relay.port)
+        store.failLoad = true
+        relay.closed = true
+        c.dropForTest()
+        withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Reconnecting } } ?: error("no reconnect: ${c.status.value}")
+    }
+
+    @Test
+    fun givenTheStoreFailsToLoad_whenTheClientIsKicked_thenItStillEndsAsKicked() = runBlocking<Unit> {
+        val store = SlowReadStore()
+        val c = client(store)
+        c.joinedVia(host.open(bindHost = LOOPBACK))
+        store.failLoad = true
+        host.kick(1)
+        assertEquals(ClientStatus.Ended(EndReason.Kicked), c.ended())
     }
 
     @Test
@@ -169,6 +264,23 @@ class SeatOwnershipTest {
         val end = c.ended()
         assertEquals(RefuseReason.RECONNECT_EXPIRED, (end?.reason as? EndReason.Refused)?.reason, "ended as $end")
         assertEquals(otherRoom, store.load(), "a seat of another room is not this client's")
+    }
+
+    @Test
+    fun givenADeclinedRequest_whenTheAppCancelsJustBeforeTheEnd_thenNoEndIsReported() = runBlocking<Unit> {
+        val c = client(InMemorySeatStore()).also { it.myAddresses = { listOf("127.0.0.9") } }
+        val job = c.requestJoin(ShortCode(1, host.open(bindHost = LOOPBACK)), "Asha") // no seat: nothing to clear
+        val request = withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isNotEmpty() }.single() } ?: error("no request")
+        var hookRan = false
+        traceSink = { if (it.startsWith("joiner: ended Refused")) { hookRan = true; job.cancel() } }
+        try {
+            host.declineRequest(request.id, request.checkCode)
+            assertTrue(withTimeoutOrNull(10.seconds) { job.join() } != null, "the join Job ended")
+        } finally {
+            traceSink = null
+        }
+        assertTrue(hookRan, "the cancel landed at the refusal's end")
+        assertTrue(c.status.value !is ClientStatus.Ended, "a cancelled client reports no end: ${c.status.value}")
     }
 
     @Test
