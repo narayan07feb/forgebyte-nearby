@@ -15,7 +15,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.channels.Channel
@@ -63,7 +62,6 @@ public class NearbyHost<S, M, V>(
     /** open() runs whole under this lock and leave() marks the room left under it: a leave waits for an open. */
     private val lifeLock = Mutex()
     private var left = false
-    private var opened = false
     internal var afterServerStart: suspend (port: Int) -> Unit = {} // tests stop open() here, after the server started
     internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
@@ -99,22 +97,21 @@ public class NearbyHost<S, M, V>(
      * to listen on: all interfaces by default (joiners on the Wi-Fi); tests use "127.0.0.1" so a port held on loopback
      * by another program on a Mac cannot answer instead of us (seen 2026-11-03: a JetBrains process answered 404).
      *
-     * After it returned a port, a second open() throws [IllegalStateException]. An open() that fails (a port in use) or
-     * sees a cancel while it sets up stops the server and the room's timer again and throws, and the app may call it
-     * again. A cancel that lands after its last step cannot be seen, so the room may be open although the caller was
-     * cancelled: after a cancelled open(), call [leave] to be sure the server is stopped. A [leave] during open() waits
-     * for it and then closes the room. A first open() after [leave] binds nothing and throws [CancellationException];
-     * any later open() throws [IllegalStateException].
+     * While its server runs, a second open() throws [IllegalStateException]. An open() that fails (a port in use) or
+     * sees a cancel while it sets up stops its server again and throws; no joiner reaches the room before open()
+     * returns, and the app may call open() again. A cancel that lands after its last step cannot be seen, so the room
+     * may be open although the caller was cancelled: after a cancelled open(), call [leave] to be sure the server is
+     * stopped. A [leave] during open() waits for it and then closes the room; after [leave], open() binds nothing and
+     * throws [CancellationException].
      */
     public suspend fun open(port: Int = 0, bindHost: String = "0.0.0.0"): Int {
         return lifeLock.withLock { openLocked(port, bindHost) }
     }
 
     private suspend fun openLocked(port: Int, bindHost: String): Int {
-        check(!opened) { "open() was already called on this host" }
-        opened = true // also for an open() refused below after leave(): a later call is a second call
         if (left) throw CancellationException("the room was left before it opened")
-        hostKey = HostKey.create() // new for this room, kept only in memory
+        check(stopServer == null) { "open() already started this host's server" }
+        val key = HostKey.create() // new for this room, kept only in memory
         val server = embeddedServer(CIO, port = port, host = bindHost) {
             install(WebSockets) {
                 pingPeriodMillis = PING.inWholeMilliseconds
@@ -139,15 +136,15 @@ public class NearbyHost<S, M, V>(
                 }
             }
             currentCoroutineContext().ensureActive() // the last point: a cancel up to here undoes the whole setup
+            hostKey = key // only now can a joiner reach the room: none is seated on an open() that is undone
             bound
         } catch (e: Throwable) {
             // Failed or cancelled before open() returned: no listening socket or ticker may stay behind.
             withContext(NonCancellable) {
-                jobs.forEach { it.cancelAndJoin() } // a tick in progress ends before open() throws
+                jobs.forEach { it.cancel() }
                 stopServer = null
-                server.stopSuspend(500, 1_000)
+                try { server.stopSuspend(500, 1_000) } catch (t: Throwable) { e.addSuppressed(t) } // keep the first error
             }
-            opened = false // nothing stays open, so the app may call open() again (as before this guard)
             throw e
         }
     }

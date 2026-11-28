@@ -51,6 +51,22 @@ class ClientLifecycleTest {
     }
 
     @Test
+    fun givenAKickedClient_whenTheAppCancelsJustBeforeTheClear_thenTheSavedSeatStays() = runBlocking<Unit> {
+        val store = InMemorySeatStore()
+        val job = client(store).joinedVia(host.open(bindHost = LOOPBACK))
+        val saved = store.load() ?: error("no seat saved on the Welcome")
+        // The last line before the clear: a cancel here meets no suspension point, so only the check stops the clear.
+        traceSink = { if (it.startsWith("joiner: ended")) job.cancel() }
+        try {
+            host.kick(1)
+            assertTrue(withTimeoutOrNull(10.seconds) { job.join() } != null, "the join Job ended")
+        } finally {
+            traceSink = null
+        }
+        assertEquals(saved, store.load(), "a cancelled client keeps its seat")
+    }
+
+    @Test
     fun givenNoLocalAddress_whenAShortCodeJoinEnds_thenTheClientIsClosed() = runBlocking<Unit> {
         val c = client(InMemorySeatStore())
         c.myAddresses = { emptyList() }
