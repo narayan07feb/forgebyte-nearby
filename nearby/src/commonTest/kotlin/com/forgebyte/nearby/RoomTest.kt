@@ -489,7 +489,7 @@ class RoomTest {
     }
 
     @Test
-    fun givenADueBotMoveWhoseGameCallThrows_whenHostLeaves_thenTheRoomStillCloses() {
+    fun givenADueBotMoveWhoseGameCallThrows_whenTheRoomIsClosedNow_thenItCloses() {
         var fail = false
         val game = object : FakeGame() {
             override fun botMove(state: FakeState, seat: Int) = if (fail) error("game bug") else super.botMove(state, seat)
@@ -501,7 +501,7 @@ class RoomTest {
         paced.room.hostMove(FakeMove(paced.room.state!!.hands[0].first()))
         paced.now = 1_000 // the bot's move is due now
         fail = true
-        paced.room.hostLeave()
+        paced.room.closeNow() // what NearbyHost.leave() calls
         assertEquals(Phase.CLOSED, paced.room.phase)
     }
 

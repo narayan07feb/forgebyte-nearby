@@ -271,18 +271,25 @@ public class Room<S, M, V>(
     /** [seenSeq]: the seq of the view the host acted on (see [ClientMsg.Move.seenSeq]). */
     public fun hostMove(move: M, seenSeq: Int? = null): List<RoomOutput> = step { play(0, move, seenSeq) }
 
-    /** The host closes the room: everyone is told and disconnected. No due bot move runs first, so a game call cannot stop it. */
-    public fun hostLeave(): List<RoomOutput> {
+    /** The host closes the room: everyone is told and disconnected. */
+    public fun hostLeave(): List<RoomOutput> = step {
+        closeAll()
+    }
+
+    /** [hostLeave] without the due bot moves and deadlines first, so a game call that throws cannot keep the room open. */
+    internal fun closeNow(): List<RoomOutput> {
         out = mutableListOf()
-        if (phase != Phase.CLOSED) {
-            phase = Phase.CLOSED
-            (seats.drop(1).mapNotNull { it.conn } + pending.map { it.conn }).forEach {
-                out += RoomOutput.Send(it, HostMsg.RoomClosed(CloseReason.HOST_LEFT))
-                out += RoomOutput.Close(it)
-            }
-            pending.clear()
-        }
+        if (phase != Phase.CLOSED) closeAll()
         return out
+    }
+
+    private fun closeAll() {
+        phase = Phase.CLOSED
+        (seats.drop(1).mapNotNull { it.conn } + pending.map { it.conn }).forEach {
+            out += RoomOutput.Send(it, HostMsg.RoomClosed(CloseReason.HOST_LEFT))
+            out += RoomOutput.Close(it)
+        }
+        pending.clear()
     }
 
     private inline fun step(block: () -> Unit): List<RoomOutput> {

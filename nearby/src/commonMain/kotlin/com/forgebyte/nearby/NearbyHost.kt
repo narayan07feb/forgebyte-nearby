@@ -238,7 +238,7 @@ public class NearbyHost<S, M, V>(
         val t0 = TimeSource.Monotonic.markNow()
         try {
             beforeHostLeave()
-            act { hostLeave() }
+            act { closeNow() } // no due game work first: a game call that throws cannot keep the room open
             jobs.forEach { it.cancel() }
             trace("host: leave: room closed sent (${t0.elapsedNow()})")
             // Let every socket send "room closed" before the server goes, or joiners would take it for a drop.
