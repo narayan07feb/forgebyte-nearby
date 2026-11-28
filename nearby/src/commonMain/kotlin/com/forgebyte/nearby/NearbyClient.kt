@@ -59,6 +59,9 @@ public sealed interface EndReason {
     public data object HostKeyMismatch : EndReason
 }
 
+/** All clients in the app check and write the shared seat store one at a time (see [NearbyClient]). */
+private val seatLock = Mutex()
+
 /**
  * A joiner's side of a room. Call [join] once; [status], [lobby] and [view] follow the room from then on.
  *
@@ -68,6 +71,12 @@ public sealed interface EndReason {
  * [resume] on a new client (the cancelled client's HTTP client is closed). At the end (after a kick, a refusal or a
  * leave) the client checks for a cancel once, just before it clears the saved seat: a cancel seen there keeps the seat;
  * one from another thread after that check can still clear it. To give the seat up, call [leave].
+ *
+ * Several clients in the app may share one [SeatStore]. A Welcome always saves (the newest Welcome wins). After that, a
+ * running client stamps the drop time or clears the seat only while the store still holds the seat this client saved or
+ * resumed (the same token and room key), so an older client cannot change or erase a newer client's seat. The library
+ * makes these checks and writes one at a time for all its clients; an app that writes the same store itself must not do
+ * so while a client runs. An expired [resume] clears the store without this check.
  */
 public class NearbyClient<M, V>(
     private val gameId: String,
@@ -179,6 +188,10 @@ public class NearbyClient<M, V>(
         return connect(seat.host, seat.port, secret = null, fingerprint = seat.fingerprint, seat.name, resumeToken = seat.token)
     }
 
+    /** The store holds the seat [mine] names (token and room key): only then may this client change it. */
+    private fun holds(mine: Pair<String, String?>?): Boolean =
+        mine != null && seatStore.load()?.let { it.token == mine.first && it.fingerprint == mine.second } == true
+
     /** Wall clock in epoch ms, for the age of a kept seat; tests set it. */
     @OptIn(ExperimentalTime::class)
     internal var wallClock: () -> Long = { Clock.System.now().toEpochMilliseconds() }
@@ -203,6 +216,7 @@ public class NearbyClient<M, V>(
         val joinId = secureRandomBytes(16).toHex() // one per join, kept across retries until the Welcome
         var pinned = fingerprint // after the first join, every reconnect must reach the same room key
         var token: String? = resumeToken
+        var mine = resumeToken?.let { it to fingerprint } // the seat this client saved or resumed: token and room key
         // A resume is a reconnect from the start: its retry time runs from now, so a dead host cannot hold it.
         var droppedAt: TimeSource.Monotonic.ValueTimeMark? = if (resumeToken != null) started else null
         var pausedAtDrop = pausedTotal() // time paused before this drop; only later pauses stop the retry clock
@@ -278,7 +292,10 @@ public class NearbyClient<M, V>(
                             token = msg.reconnectToken
                             droppedAt = null
                             saved = SavedSeat(host, port, secure.hostFingerprint, gameId, name, msg.reconnectToken)
-                            seatStore.save(saved!!)
+                            seatLock.withLock {
+                                seatStore.save(saved!!)
+                                mine = msg.reconnectToken to secure.hostFingerprint
+                            }
                         }
                         end = handle(msg)
                         if (end != null) break
@@ -301,7 +318,9 @@ public class NearbyClient<M, V>(
                     val at = droppedAt ?: TimeSource.Monotonic.markNow().also {
                         droppedAt = it
                         pausedAtDrop = pausedTotal()
-                        saved?.let { seat -> seatStore.save(seat.copy(droppedAtMs = wallClock())) } // the kept seat's age
+                        saved?.let { seat -> // the kept seat's age
+                            seatLock.withLock { if (holds(mine)) seatStore.save(seat.copy(droppedAtMs = wallClock())) }
+                        }
                     }
                     pausedSince == null && retried(at) > retryFor
                 }
@@ -309,10 +328,14 @@ public class NearbyClient<M, V>(
             }
             end?.let {
                 trace("joiner: ended $it")
-                currentCoroutineContext().ensureActive() // a cancel up to here keeps the saved seat (class KDoc)
                 // The seat is gone for good after a refusal, a kick or a leave. After Unreachable the host may still hold it
                 // (a bot plays it), so the token stays for a later resume (ceo, 16 Nov 2026). A join without a seat keeps it.
-                if (token != null && it != EndReason.Unreachable) seatStore.clear()
+                if (token != null && it != EndReason.Unreachable) seatLock.withLock {
+                    if (holds(mine)) {
+                        currentCoroutineContext().ensureActive() // a cancel up to here keeps the saved seat (class KDoc)
+                        seatStore.clear()
+                    }
+                }
                 _status.value = ClientStatus.Ended(it)
                 http.close()
                 return@launch
