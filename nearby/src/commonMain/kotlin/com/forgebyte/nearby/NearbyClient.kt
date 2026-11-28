@@ -10,7 +10,6 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -23,14 +22,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlin.concurrent.Volatile
-import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -62,21 +59,12 @@ public sealed interface EndReason {
     public data object HostKeyMismatch : EndReason
 }
 
-/** All clients in the app write their saved seat one at a time (see [NearbyClient]). */
-private val seatLock = Mutex()
-
 /**
  * A joiner's side of a room. Call [join] once; [status], [lobby] and [view] follow the room from then on.
  *
  * To end the client without leaving the seat (the app's screen or process goes away), cancel the Job that [join],
  * [requestJoin] or [resume] returned: no Leave message is sent (the socket just closes), the host keeps the seat for its
- * reconnect window, and the saved seat stays in the [SeatStore] for a later [resume]. A cancel that lands while a
- * [SeatStore] write already runs does not undo that write. To give the seat up, call [leave].
- *
- * The store is shared: this client saves its seat on each Welcome, and later writes or clears it only while the store
- * still holds the seat this client saved, so an older client cannot erase or change a newer client's seat. The library
- * makes these checks and writes one at a time for all clients in the app; an app that writes the same store itself must
- * not do so while a client runs. A Welcome always saves: the newest Welcome wins.
+ * reconnect window, and the saved seat stays in the [SeatStore] for a later [resume]. To give the seat up, call [leave].
  */
 public class NearbyClient<M, V>(
     private val gameId: String,
@@ -100,6 +88,10 @@ public class NearbyClient<M, V>(
             maxFrameSize = 256L * 1024
         }
     }
+
+    /** Completes when the HTTP client is closed; tests check teardown with it. */
+    internal val httpClosed: Job get() = http.coroutineContext[Job]!!
+
     /** The open connection and its encryption; null while disconnected. */
     private class Link(val socket: DefaultClientWebSocketSession, val secure: SecureSession)
 
@@ -111,12 +103,6 @@ public class NearbyClient<M, V>(
     @Volatile private var attemptJob: Job? = null
     private val sendLock = Mutex() // seal and send in one step, so frame counters reach the host in order
     @Volatile private var leaving = false
-    /** Completes when the HTTP client is closed; tests check teardown with it. */
-    internal val httpClosed: Job get() = http.coroutineContext[Job]!!
-
-    /** The token of the seat this client last saved; the store is changed for this client only while it holds it. */
-    @Volatile private var savedToken: String? = null
-    @Volatile private var savedFingerprint: String? = null // with [savedToken]: the room of the seat this client saved
     @Volatile private var lastSeq = 0
 
     /** This connection has its Welcome. The host takes any later message as proof of that, so none goes out before. */
@@ -183,15 +169,9 @@ public class NearbyClient<M, V>(
         val droppedAt = seat.droppedAtMs
         if (droppedAt != null && wallClock() - droppedAt > keptSeatFor.inWholeMilliseconds) {
             trace("joiner: kept seat dropped ${wallClock() - droppedAt} ms ago; not resumed")
-            http.close()
-            // Under the store lock, and only this exact record: a newer save of the same seat is not expired. It runs at
-            // once when the lock is free, so Ended is set before resume() returns in the usual case.
-            return scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                seatLock.withLock {
-                    if (storeCall("load", false) { seatStore.load() == seat } && isActive) storeCall("clear", Unit) { seatStore.clear() }
-                } // cancelled: keep it
-                _status.value = ClientStatus.Ended(EndReason.Unreachable)
-            }
+            seatStore.clear()
+            _status.value = ClientStatus.Ended(EndReason.Unreachable)
+            return Job().apply { complete() }
         }
         return connect(seat.host, seat.port, secret = null, fingerprint = seat.fingerprint, seat.name, resumeToken = seat.token)
     }
@@ -216,8 +196,6 @@ public class NearbyClient<M, V>(
     private fun connect(
         host: String, port: Int, secret: String?, fingerprint: String?, name: String, resumeToken: String? = null,
     ): Job = scope.launch {
-        savedToken = resumeToken // a resumed seat is this client's own
-        savedFingerprint = fingerprint
         val started = TimeSource.Monotonic.markNow()
         val joinId = secureRandomBytes(16).toHex() // one per join, kept across retries until the Welcome
         var pinned = fingerprint // after the first join, every reconnect must reach the same room key
@@ -293,18 +271,11 @@ public class NearbyClient<M, V>(
                         val msg = NearbyProtocol.decodeHost(text) ?: continue
                         if (msg is HostMsg.Welcome) {
                             trace("joiner: welcome, seat ${msg.lobby.yourSeat}")
-                            val seat = SavedSeat(host, port, secure.hostFingerprint, gameId, name, msg.reconnectToken)
-                            seatLock.withLock {
-                                currentCoroutineContext().ensureActive() // a cancelled client saves nothing
-                                seatStore.save(seat)
-                                savedToken = msg.reconnectToken
-                                savedFingerprint = seat.fingerprint
-                            }
-                            // Only after the save: if it throws, the next retry still uses the token that is on disk.
+                            welcomed = true
                             token = msg.reconnectToken
                             droppedAt = null
-                            saved = seat
-                            welcomed = true // only now: a move or ready makes the host drop the old token
+                            saved = SavedSeat(host, port, secure.hostFingerprint, gameId, name, msg.reconnectToken)
+                            seatStore.save(saved!!)
                         }
                         end = handle(msg)
                         if (end != null) break
@@ -327,7 +298,7 @@ public class NearbyClient<M, V>(
                     val at = droppedAt ?: TimeSource.Monotonic.markNow().also {
                         droppedAt = it
                         pausedAtDrop = pausedTotal()
-                        saved?.let { seat -> saveIfMine(seat.copy(droppedAtMs = wallClock())) } // the kept seat's age
+                        saved?.let { seat -> seatStore.save(seat.copy(droppedAtMs = wallClock())) } // the kept seat's age
                     }
                     pausedSince == null && retried(at) > retryFor
                 }
@@ -337,7 +308,7 @@ public class NearbyClient<M, V>(
                 trace("joiner: ended $it")
                 // The seat is gone for good after a refusal, a kick or a leave. After Unreachable the host may still hold it
                 // (a bot plays it), so the token stays for a later resume (ceo, 16 Nov 2026). A join without a seat keeps it.
-                if (token != null && it != EndReason.Unreachable) clearIfMine()
+                if (token != null && it != EndReason.Unreachable) seatStore.clear()
                 _status.value = ClientStatus.Ended(it)
                 http.close()
                 return@launch
@@ -346,33 +317,6 @@ public class NearbyClient<M, V>(
             delay(1_000)
         }
     }.also { job -> job.invokeOnCompletion { http.close() } } // also when the app cancels it (see the class KDoc)
-
-    /** Writes [seat] only while the store still holds the seat this client saved (see the class KDoc). */
-    private suspend fun saveIfMine(seat: SavedSeat) = seatLock.withLock {
-        if (!storeCall("load", false) { ownsStoredSeat() }) return@withLock
-        currentCoroutineContext().ensureActive() // after the load: a cancel while it ran writes nothing
-        storeCall("save", Unit) { seatStore.save(seat) }
-    }
-
-    private suspend fun clearIfMine() = seatLock.withLock {
-        if (!storeCall("load", false) { ownsStoredSeat() }) return@withLock
-        currentCoroutineContext().ensureActive() // a cancelled client keeps its seat (see the class KDoc)
-        storeCall("clear", Unit) { seatStore.clear() }
-    }
-
-    /** The store still holds the seat this client saved: the same token in the same room. */
-    private fun ownsStoredSeat(): Boolean =
-        seatStore.load()?.let { it.token == savedToken && it.fingerprint == savedFingerprint } == true
-
-    /** An app's store that throws is traced and skipped, so a reconnect or an end still goes on (not the Welcome save). */
-    private inline fun <T> storeCall(what: String, failed: T, call: () -> T): T = try {
-        call()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        trace("joiner: seat store $what failed: ${e::class.simpleName}")
-        failed
-    }
 
     /**
      * Runs one connect attempt, and cancels it when [left] runs out before [done] (the key exchange is through). A port
