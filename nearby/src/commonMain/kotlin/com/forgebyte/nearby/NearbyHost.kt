@@ -99,12 +99,12 @@ public class NearbyHost<S, M, V>(
      * to listen on: all interfaces by default (joiners on the Wi-Fi); tests use "127.0.0.1" so a port held on loopback
      * by another program on a Mac cannot answer instead of us (seen 2026-11-03: a JetBrains process answered 404).
      *
-     * Call it once. A cancel that open() sees while it sets up stops the server and the room's timer again, and open()
-     * throws [CancellationException]. A cancel that lands after its last step cannot be seen, so the room may be open
-     * although the caller was cancelled: after a cancelled open(), call [leave] to be sure the server is stopped. A [leave]
-     * during open() waits for it and then closes the room. A first open() after [leave] binds nothing and throws
-     * [CancellationException]; any later open() throws [IllegalStateException]. An open() cancelled while it still waits
-     * for a [leave] has not run, so it does not count as the first.
+     * After it returned a port, a second open() throws [IllegalStateException]. An open() that fails (a port in use) or
+     * sees a cancel while it sets up stops the server and the room's timer again and throws, and the app may call it
+     * again. A cancel that lands after its last step cannot be seen, so the room may be open although the caller was
+     * cancelled: after a cancelled open(), call [leave] to be sure the server is stopped. A [leave] during open() waits
+     * for it and then closes the room. A first open() after [leave] binds nothing and throws [CancellationException];
+     * any later open() throws [IllegalStateException].
      */
     public suspend fun open(port: Int = 0, bindHost: String = "0.0.0.0"): Int {
         return lifeLock.withLock { openLocked(port, bindHost) }
@@ -112,7 +112,7 @@ public class NearbyHost<S, M, V>(
 
     private suspend fun openLocked(port: Int, bindHost: String): Int {
         check(!opened) { "open() was already called on this host" }
-        opened = true // also for an open() refused below: a later call is a second call
+        opened = true // also for an open() refused below after leave(): a later call is a second call
         if (left) throw CancellationException("the room was left before it opened")
         hostKey = HostKey.create() // new for this room, kept only in memory
         val server = embeddedServer(CIO, port = port, host = bindHost) {
@@ -141,12 +141,13 @@ public class NearbyHost<S, M, V>(
             currentCoroutineContext().ensureActive() // the last point: a cancel up to here undoes the whole setup
             bound
         } catch (e: Throwable) {
-            // Cancelled before open() returned: no listening socket or ticker may stay behind.
+            // Failed or cancelled before open() returned: no listening socket or ticker may stay behind.
             withContext(NonCancellable) {
                 jobs.forEach { it.cancelAndJoin() } // a tick in progress ends before open() throws
                 stopServer = null
                 server.stopSuspend(500, 1_000)
             }
+            opened = false // nothing stays open, so the app may call open() again (as before this guard)
             throw e
         }
     }

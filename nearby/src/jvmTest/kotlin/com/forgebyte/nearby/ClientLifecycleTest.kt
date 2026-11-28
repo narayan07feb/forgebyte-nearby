@@ -28,8 +28,8 @@ class ClientLifecycleTest {
         host.leave()
     }
 
-    private fun client(store: SeatStore) =
-        NearbyClient("fake", Harness.GAME_VERSION, FakeMove.serializer(), FakeView.serializer(), scope, seatStore = store)
+    private fun client(store: SeatStore, on: CoroutineScope = scope) =
+        NearbyClient("fake", Harness.GAME_VERSION, FakeMove.serializer(), FakeView.serializer(), on, seatStore = store)
 
     private suspend fun NearbyClient<FakeMove, FakeView>.joinedVia(port: Int): kotlinx.coroutines.Job {
         val job = join(JoinCode(LOOPBACK, port, Harness.SECRET, host.fingerprint!!), "Asha")
@@ -56,6 +56,14 @@ class ClientLifecycleTest {
         c.myAddresses = { emptyList() }
         c.requestJoin(ShortCode.of("192.0.2.7", 4000)!!, "Asha").join() // a documentation address, never reached
         assertEquals(ClientStatus.Ended(EndReason.Unreachable), c.status.value)
+        assertTrue(withTimeoutOrNull(5.seconds) { c.httpClosed.join() } != null, "the HTTP client is closed")
+    }
+
+    @Test
+    fun givenACancelledScope_whenAShortCodeJoinHasNoAddress_thenTheClientIsStillClosed() = runBlocking<Unit> {
+        val c = client(InMemorySeatStore(), CoroutineScope(kotlinx.coroutines.Job().apply { cancel() }))
+        c.myAddresses = { emptyList() }
+        c.requestJoin(ShortCode.of("192.0.2.7", 4000)!!, "Asha").join() // the Job's body never runs
         assertTrue(withTimeoutOrNull(5.seconds) { c.httpClosed.join() } != null, "the HTTP client is closed")
     }
 
