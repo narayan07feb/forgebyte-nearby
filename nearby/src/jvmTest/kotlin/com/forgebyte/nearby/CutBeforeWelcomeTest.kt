@@ -281,16 +281,18 @@ class CutBeforeWelcomeTest {
 
     /**
      * The original race window: the host's answer has started (it holds the code it compared) but has not reached the
-     * room lock when the retry moves the request. The answer is parked at the test hook until the move is done. The
-     * code must be compared inside the locked step, so the answer takes nothing; a check made before the lock would
-     * seat the new connection.
+     * room lock when the retry moves the request. The answer is parked at the test hook, the last step before the lock
+     * wait, until the move is done. The code must be compared inside the locked step, so the answer takes nothing; a
+     * code compared anywhere before the lock wait (in the answer or in its caller) would seat the new connection.
+     * A round whose retry shows the same code (rare) is skipped; the test is skipped only if both rounds were.
      */
     @Test
     fun givenAnswerParkedBeforeTheLock_whenTheRetryMovesTheRequestMeanwhile_thenTheAnswerTakesNothing() = runBlocking<Unit> {
+        var checked = 0
         for (accept in listOf(true, false)) {
             val h = NearbyHost(FakeGame(), Harness.config(), scope)
+            val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
             try {
-                val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
                 val parked = kotlinx.coroutines.CompletableDeferred<Unit>()
                 h.beforeAnswerLock = { parked.complete(Unit); gate.await() }
                 val relay = CutRelay(h.open(bindHost = LOOPBACK), halfOpen = true).also { relays += it }
@@ -305,7 +307,7 @@ class CutBeforeWelcomeTest {
                 }?.single() ?: error("no retry: ${h.joinRequests.value}")
                 if (next.id != seen.id) {
                     assertTrue(relay.connections.get() >= 3, "a new id only after a dropped same-code retry")
-                    org.junit.Assume.assumeTrue("the retry showed the same code: dropped, not moved", false)
+                    continue // the retry showed the same code: dropped, not moved; this round checks nothing
                 }
                 h.beforeAnswerLock = {}
                 gate.complete(Unit)
@@ -314,10 +316,13 @@ class CutBeforeWelcomeTest {
                 assertEquals(listOf(next), h.joinRequests.value, "accept=$accept: the moved request still waits")
                 assertTrue(h.acceptRequest(next.id, next.checkCode))
                 assertEquals(ClientStatus.Connected, withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Connected } })
+                checked++
             } finally {
+                gate.complete(Unit) // a failed or skipped round does not leave its answer parked
                 withTimeoutOrNull(10.seconds) { h.leave() }
             }
         }
+        org.junit.Assume.assumeTrue("both retries showed the same code: dropped, not moved", checked > 0)
     }
 
     @Test

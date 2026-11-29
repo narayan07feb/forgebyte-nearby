@@ -64,7 +64,7 @@ public class NearbyHost<S, M, V>(
     internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
-    internal var beforeAnswerLock: suspend () -> Unit = {} // tests park an answer here, before the room lock
+    @Volatile internal var beforeAnswerLock: suspend () -> Unit = {} // tests park an answer here: the last step before the room lock
 
     private val _lobby = MutableStateFlow(room.hostLobby)
     public val lobby: StateFlow<Lobby> = _lobby.asStateFlow()
@@ -186,8 +186,7 @@ public class NearbyHost<S, M, V>(
 
     private suspend fun answer(id: Int, checkCode: String, accept: Boolean): Boolean {
         var took = false
-        beforeAnswerLock()
-        act { answerRequest(id, checkCode, accept).also { took = it.second }.first }
+        act(beforeAnswerLock) { answerRequest(id, checkCode, accept).also { took = it.second }.first }
         return took
     }
 
@@ -294,6 +293,12 @@ public class NearbyHost<S, M, V>(
     }
 
     private fun now() = started.elapsedNow().inWholeMilliseconds
+
+    /** [act], with [beforeLock] (a test hook) as the last step before it waits for the room lock. */
+    private suspend fun act(beforeLock: suspend () -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>) {
+        beforeLock()
+        act(call)
+    }
 
     private suspend fun act(call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
         for (out in room.call()) when (out) {
