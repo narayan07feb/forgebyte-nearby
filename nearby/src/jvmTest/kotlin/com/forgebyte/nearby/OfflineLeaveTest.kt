@@ -115,6 +115,7 @@ class OfflineLeaveTest {
         assertTrue(job.isCompleted, "the reconnect loop has stopped when leave() returns")
         assertEquals(null, store.load(), "the client's own saved seat is cleared")
         assertTrue(withTimeoutOrNull(5.seconds) { c.httpClosed.join() } != null, "the HTTP client is closed")
+        delay(500) // a connection the kernel had already taken is counted by now
         val tries = relay.accepted.get()
         delay(2_500) // the loop retries about once a second while it runs
         assertEquals(tries, relay.accepted.get(), "no reconnect attempt after leave()")
@@ -147,6 +148,39 @@ class OfflineLeaveTest {
         assertTrue(c.leaveWithin(), "leave() returned")
         assertEquals(ClientStatus.Ended(EndReason.Left), c.status.value)
         assertEquals(newer, store.load(), "only the seat this client saved may be cleared")
+    }
+
+    @Test
+    fun givenARequestWaitingForTheHost_whenTheClientLeaves_thenTheRequestGoesAndTheClientEndsLeft() = runBlocking<Unit> {
+        val c = client(InMemorySeatStore())
+        c.requestJoin(RoomAd("k", "Den", "fake", PROTOCOL_VERSION, Harness.GAME_VERSION, 3, LOOPBACK, host.open(bindHost = LOOPBACK)), "Asha")
+        withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isNotEmpty() } } ?: error("no request")
+        assertTrue(c.leaveWithin(), "leave() returned")
+        assertEquals(ClientStatus.Ended(EndReason.Left), c.status.value)
+        assertTrue(withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isEmpty() } } != null, "the host was told: the request is gone")
+        assertEquals(listOf("Host"), host.lobby.value.seats.map { it.name })
+    }
+
+    @Test
+    fun givenTheLinkIsDown_whenLeaveIsCalledTwiceAtOnce_thenBothReturnAndTheClientEndsLeft() = runBlocking<Unit> {
+        val store = InMemorySeatStore()
+        val c = offline(store).c
+        val a = scope.async { c.leave() }
+        val b = scope.async { c.leave() }
+        assertTrue(withTimeoutOrNull(15.seconds) { a.await(); b.await() } != null, "both calls returned")
+        assertEquals(ClientStatus.Ended(EndReason.Left), c.status.value)
+        assertEquals(null, store.load())
+    }
+
+    @Test
+    fun givenNoJoinYet_whenTheClientLeaves_thenALaterJoinStillConnectsAndReconnects() = runBlocking<Unit> {
+        val c = client(InMemorySeatStore())
+        assertTrue(c.leaveWithin(), "leave() returned")
+        c.join(JoinCode(LOOPBACK, host.open(bindHost = LOOPBACK), Harness.SECRET, host.fingerprint!!), "Asha")
+        assertEquals(ClientStatus.Connected, withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Connected } })
+        c.dropForTest()
+        // A leave() that had marked this client as leaving would end it Left here instead of reconnecting.
+        assertEquals(ClientStatus.Reconnecting, withTimeoutOrNull(10.seconds) { c.status.first { it is ClientStatus.Reconnecting || it is ClientStatus.Ended } })
     }
 
     @Test

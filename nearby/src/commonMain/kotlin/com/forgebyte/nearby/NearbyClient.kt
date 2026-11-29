@@ -435,19 +435,21 @@ public class NearbyClient<M, V>(
 
     /**
      * Gives the seat up and ends this client with [EndReason.Left]. It returns once the client has ended; a client that
-     * has already ended (kicked, refused, unreachable, left) keeps its end, and this call changes nothing.
+     * has already ended (kicked, refused, unreachable, left), or never joined, keeps its state, and this call changes
+     * nothing.
      *
-     * With a working link the host is told and frees the seat at once. While the link is down (Reconnecting), or when
-     * the host does not let the link end within a few seconds, the client ends here: it stops its reconnect attempts,
-     * and the host is not told. The host then keeps the seat for its reconnect window (in a running game a bot may
-     * play it). Either way the client clears its own saved seat (only while the store still holds it), also when the
-     * caller is cancelled meanwhile; a store call that blocks delays the return.
+     * With a working link the host is told and frees the seat at once (not in the short moment after a reconnect's key
+     * exchange and before its Hello: the host ignores a Leave there). While the link is down (Reconnecting), or when
+     * the link fails while the Leave goes out, the host is not told: it keeps the seat for its reconnect window (in a
+     * running game a bot may play it). Either way the client stops its reconnect attempts and clears its own saved seat
+     * (only while the store still holds it). This runs to the end also when the caller is cancelled meanwhile; a store
+     * call that blocks delays the return.
      */
     public suspend fun leave() {
-        leaving = true
-        val sent = send(ClientMsg.Leave)
         val job = connectJob ?: return
         withContext(NonCancellable) {
+            leaving = true
+            val sent = send(ClientMsg.Leave) // a dead link fails it within the client's ping timeout
             if (sent) {
                 try {
                     link?.socket?.run {
@@ -455,10 +457,8 @@ public class NearbyClient<M, V>(
                         close()
                     }
                 } catch (_: Exception) {
-                    // the link failed while closing: the local end below still runs
+                    // the link failed while closing: the end below still runs
                 }
-                // The host was told: the loop ends Left by itself and clears the seat (see connect).
-                if (withTimeoutOrNull(LEAVE_FOR) { job.join() } != null) return@withContext
             }
             job.cancelAndJoin() // no reconnect attempt runs after this
             if (_status.value is ClientStatus.Ended) return@withContext
@@ -511,8 +511,6 @@ public class NearbyClient<M, V>(
         val RETRY_FOR = 120.seconds
         val KEPT_SEAT_FOR = 10.minutes
         val CONNECT_FOR = 5.seconds
-        /** How long [leave] waits for the host to end a link it was told to close, before it ends the client here. */
-        val LEAVE_FOR = 5.seconds
         val HANDSHAKE_FOR = 5.seconds
         /** How long a session that has started to close may stay open before the attempt ends (silent link). */
         val CLOSE_GRACE = 2.seconds
