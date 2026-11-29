@@ -75,13 +75,15 @@ private val seatLock = Mutex()
  * the end: a cancel seen there keeps the seat; one from another thread after that check can still clear it. To give
  * the seat up, call [leave].
  *
- * Several clients in the app may share one [SeatStore]. A Welcome always saves, also when the client is cancelled while
- * it waits for another client's store call. Saves run one at a time, so when two Welcomes arrive close together the
- * one whose save runs last stays in the store. After that, a running client stamps the drop time or clears the seat only while the store still holds the seat this client saved or
- * resumed (the same token and room key), so an older client cannot change or erase a newer client's seat. The library
- * makes these checks and writes one at a time for all its clients; an app that writes the same store itself must not do
- * so while a client runs. When [SeatStore.load] throws an [Exception], the owner is unknown: the client skips that write and goes on.
- * An expired [resume] clears the store without this check.
+ * Several clients in the app may share one [SeatStore]. Every Welcome saves, also the Welcome after a reconnect, and
+ * also when the client is cancelled while it waits for another client's store call (so a store call that blocks delays
+ * that client's end). Saves run one at a time: when two Welcomes arrive close together, the one whose save runs last
+ * stays in the store. Between its Welcomes, a running client stamps the drop time or clears the seat only while the
+ * store still holds the seat this client saved or resumed (the same token and room key). So, except by its own Welcome,
+ * a client cannot change or erase another client's seat, and a [resume] whose seat is not the one in the store clears
+ * nothing at its end. The library makes these checks and writes one at a time for all its clients; an app that writes
+ * the same store itself must not do so while a client runs. When [SeatStore.load] throws an [Exception], the owner is
+ * unknown: the client skips that write and goes on. An expired [resume] clears the store without this check.
  */
 public class NearbyClient<M, V>(
     private val gameId: String,
