@@ -213,7 +213,7 @@ class CutBeforeWelcomeTest {
         relay.cutFirst() // the host is still deciding
         // The host notices the drop before the retry gets through: the relay holds the retry until the list is empty.
         withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isEmpty() } } ?: error("the drop was not noticed")
-        assertTrue(relay.retryHeld.await(10, java.util.concurrent.TimeUnit.SECONDS), "the joiner retried") // under the host's 15 s link timeout
+        assertTrue(relay.retryHeld.await(10, java.util.concurrent.TimeUnit.SECONDS), "the joiner retried")
         assertFalse(host.acceptRequest(first.id, first.checkCode))
         assertFalse(host.declineRequest(first.id, first.checkCode))
         relay.releaseRetry.countDown()
@@ -233,7 +233,8 @@ class CutBeforeWelcomeTest {
      * (same id, new code) while the host still held the old socket, before the host tapped. The answer for what the host
      * saw must do nothing; the host sees the new request and answers it. [decline]: the same with Decline.
      */
-    private suspend fun answerAfterRetry(decline: Boolean, host: NearbyHost<FakeState, FakeMove, FakeView> = this.host) {
+    /** Returns false when the retry showed the same code (rare), so this round checked nothing. */
+    private suspend fun answerAfterRetry(decline: Boolean, host: NearbyHost<FakeState, FakeMove, FakeView> = this.host): Boolean {
         val port = host.open(bindHost = LOOPBACK)
         val relay = CutRelay(port, halfOpen = true).also { relays += it }
         val c = joiner()
@@ -247,14 +248,14 @@ class CutBeforeWelcomeTest {
         // equal (rare), the room drops the request, closes that retry, and Asha comes back on a third connection as a
         // new request: only then is a new id allowed, and the test is skipped. The window inside an answer is tested
         // by givenAnswerParkedBeforeTheLock_... .
-        val next = withTimeoutOrNull(15.seconds) {
+        val next = withTimeoutOrNull(10.seconds) { // under the host's 15 s link timeout for the kept socket
             host.joinRequests.first { r ->
                 r.size == 2 && (r[0].id == seen.id && r[0].checkCode != seen.checkCode || r.none { it.id == seen.id })
             }
         } ?: error("no retry: ${host.joinRequests.value}")
         if (next[0].id != seen.id) {
             assertTrue(relay.connections.get() >= 3, "a new id only after a dropped same-code retry: ${relay.connections.get()} connections")
-            org.junit.Assume.assumeTrue("the retry showed the same code: dropped, not moved", false)
+            return false // the retry showed the same code: dropped, not moved
         }
         val moved = next.first()
         assertEquals(listOf("Asha", "Bo"), host.joinRequests.value.map { it.name }, "the retry moved Asha's request in place")
@@ -277,6 +278,7 @@ class CutBeforeWelcomeTest {
             assertEquals(listOf("Host", "Asha"), host.lobby.value.seats.map { it.name })
         }
         assertEquals(listOf(bo), host.joinRequests.value)
+        return true
     }
 
     /**
@@ -302,7 +304,7 @@ class CutBeforeWelcomeTest {
                 val answer = scope.async { if (accept) h.acceptRequest(seen.id, seen.checkCode) else h.declineRequest(seen.id, seen.checkCode) }
                 withTimeoutOrNull(10.seconds) { parked.await() } ?: error("the answer never reached the hook")
                 relay.cutFirstJoinerSide()
-                val next = withTimeoutOrNull(15.seconds) {
+                val next = withTimeoutOrNull(10.seconds) { // under the host's 15 s link timeout for the kept socket
                     h.joinRequests.first { r -> r.size == 1 && (r[0].id == seen.id && r[0].checkCode != seen.checkCode || r[0].id != seen.id) }
                 }?.single() ?: error("no retry: ${h.joinRequests.value}")
                 if (next.id != seen.id) {
@@ -327,12 +329,12 @@ class CutBeforeWelcomeTest {
 
     @Test
     fun givenRequestJoin_whenRetryMovesTheRequestBeforeAccept_thenAcceptWithTheOldCodeReturnsFalseAndTheNewRequestIsAccepted() = runBlocking<Unit> {
-        answerAfterRetry(decline = false)
+        org.junit.Assume.assumeTrue("the retry showed the same code: dropped, not moved", answerAfterRetry(decline = false))
     }
 
     @Test
     fun givenRequestJoin_whenRetryMovesTheRequestBeforeDecline_thenDeclineWithTheOldCodeReturnsFalseAndTheNewRequestIsDeclined() = runBlocking<Unit> {
-        answerAfterRetry(decline = true)
+        org.junit.Assume.assumeTrue("the retry showed the same code: dropped, not moved", answerAfterRetry(decline = true))
     }
 
     @Test
@@ -384,14 +386,16 @@ class CutBeforeWelcomeTest {
 
     @Test
     fun givenRetryBeforeTheAnswer_repeatedWithAcceptAndDecline_thenEachTimeTheOldAnswerReturnsFalse() = runBlocking<Unit> {
+        var checked = 0
         repeat(ROUNDS) {
             val h = NearbyHost(FakeGame(), Harness.config(), scope)
             try {
-                answerAfterRetry(decline = it % 2 == 1, host = h)
+                if (answerAfterRetry(decline = it % 2 == 1, host = h)) checked++
             } finally {
                 withTimeoutOrNull(10.seconds) { h.leave() }
             }
         }
+        org.junit.Assume.assumeTrue("every retry showed the same code: dropped, not moved", checked > 0)
     }
 
     private companion object {
