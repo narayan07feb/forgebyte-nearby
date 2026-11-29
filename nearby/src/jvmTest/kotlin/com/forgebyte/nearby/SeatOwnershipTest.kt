@@ -98,95 +98,122 @@ class SeatOwnershipTest {
         override fun clear() = inner.clear()
     }
 
-    /** A store whose next [load] reads, then waits after [entered] until [release]: the owner check of a slow disk. */
+    /**
+     * A store whose next [load] reads, then waits after [entered] until [release]: the owner check of a slow disk.
+     * [calls] logs each call in order; [peek] reads the seat without a logged or failing load.
+     */
     private class SlowReadStore : SeatStore {
         private val inner = InMemorySeatStore()
         @Volatile var pauseAfterRead = false
         @Volatile var failLoad = false
+        @Volatile var releaseTimedOut = false
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val calls: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+        fun peek(): SavedSeat? = inner.load()
+        fun callsSince(mark: Int): List<String> = synchronized(calls) { calls.drop(mark) }
         override fun load(): SavedSeat? {
-            if (failLoad) error("disk read failed")
+            if (failLoad) { calls += "load failed"; error("disk read failed") }
+            calls += "load"
             val seat = inner.load()
-            if (pauseAfterRead) { pauseAfterRead = false; entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+            if (pauseAfterRead) {
+                pauseAfterRead = false
+                entered.countDown()
+                if (!release.await(10, TimeUnit.SECONDS)) releaseTimedOut = true
+            }
             return seat
         }
-        override fun save(seat: SavedSeat) = inner.save(seat)
-        override fun clear() = inner.clear()
+        override fun save(seat: SavedSeat) { calls += "save ${seat.name}"; inner.save(seat) }
+        override fun clear() { calls += "clear"; inner.clear() }
+    }
+
+    /** The old client is paused inside its end check (it holds the store lock while it waits). */
+    private suspend fun kickedAndPaused(store: SlowReadStore, port: Int): NearbyClient<FakeMove, FakeView> {
+        val old = client(store)
+        old.joinedVia(port)
+        store.pauseAfterRead = true
+        host.kick(1)
+        assertTrue(store.entered.await(10, TimeUnit.SECONDS), "the old client's owner check started")
+        return old
+    }
+
+    /** A new client that reached the line just before its Welcome's save waits for the store lock. */
+    private suspend fun freshAtTheSave(store: SlowReadStore, port: Int): kotlinx.coroutines.Job {
+        val fresh = client(store)
+        val atSave = CompletableDeferred<Unit>()
+        fresh.beforeWelcomeSave = { atSave.complete(Unit) }
+        val job = fresh.join(JoinCode(LOOPBACK, port, Harness.SECRET, host.fingerprint!!), "Bea")
+        assertTrue(withTimeoutOrNull(10.seconds) { atSave.await() } != null, "the new client read its Welcome")
+        delay(300) // a save that does not wait for the old client's lock lands here
+        assertTrue("save Bea" !in store.calls, "the new save waits while the old client checks: ${store.calls}")
+        return job
     }
 
     @Test
     fun givenAnOldClientChecksItsSeat_whenANewClientsWelcomeArrives_thenTheNewSeatIsSavedAfterTheClear() = runBlocking<Unit> {
         val store = SlowReadStore()
         val port = host.open(bindHost = LOOPBACK)
-        val old = client(store)
-        old.joinedVia(port)
-        store.pauseAfterRead = true // the old client's end check reads its own seat, then waits
-        host.kick(1)
-        assertTrue(store.entered.await(10, TimeUnit.SECONDS), "the old client's owner check started")
-        val welcomed = CompletableDeferred<Unit>()
-        traceSink = { if (it.startsWith("joiner: welcome")) welcomed.complete(Unit) }
+        val old = kickedAndPaused(store, port)
+        val mark = store.calls.size
         try {
-            val fresh = client(store)
-            fresh.join(JoinCode(LOOPBACK, port, Harness.SECRET, host.fingerprint!!), "Bea")
-            assertTrue(withTimeoutOrNull(10.seconds) { welcomed.await() } != null, "the new client read its Welcome")
-            delay(300) // without one lock for all clients, the new save lands here, before the old clear
+            freshAtTheSave(store, port)
             store.release.countDown()
             assertEquals(ClientStatus.Ended(EndReason.Kicked), old.ended())
-            assertEquals(ClientStatus.Connected, withTimeoutOrNull(10.seconds) { fresh.status.first { it == ClientStatus.Connected } })
+            withTimeoutOrNull(10.seconds) { while ("save Bea" !in store.calls) delay(20) }
         } finally {
-            traceSink = null
             store.release.countDown()
         }
-        assertEquals("Bea", store.load()?.name, "the new client's seat is in the store: ${store.load()}")
+        assertTrue(!store.releaseTimedOut, "the old client's read was released by the test")
+        assertEquals(listOf("clear", "save Bea"), store.callsSince(mark), "the old clear runs first, then the new save")
+        assertEquals("Bea", store.peek()?.name, "the new client's seat is in the store")
     }
 
     @Test
-    fun givenAWelcomeWaitsForTheStoreLock_whenTheAppCancelsTheNewClient_thenItsSeatIsStillSaved() = runBlocking<Unit> {
+    fun givenAWelcomeSaveHeldBackByAnotherClient_whenTheAppCancelsTheNewClient_thenItsSeatIsStillSaved() = runBlocking<Unit> {
         val store = SlowReadStore()
         val port = host.open(bindHost = LOOPBACK)
-        val old = client(store)
-        old.joinedVia(port)
-        store.pauseAfterRead = true // the old client holds the store lock in its end check
-        host.kick(1)
-        assertTrue(store.entered.await(10, TimeUnit.SECONDS), "the old client's owner check started")
-        val welcomed = CompletableDeferred<Unit>()
-        traceSink = { if (it.startsWith("joiner: welcome")) welcomed.complete(Unit) }
+        val old = kickedAndPaused(store, port)
+        val mark = store.calls.size
         try {
-            val job = client(store).join(JoinCode(LOOPBACK, port, Harness.SECRET, host.fingerprint!!), "Bea")
-            assertTrue(withTimeoutOrNull(10.seconds) { welcomed.await() } != null, "the new client read its Welcome")
-            delay(300) // now waiting for the lock
+            val job = freshAtTheSave(store, port)
             job.cancel()
             store.release.countDown()
             assertTrue(withTimeoutOrNull(10.seconds) { job.join() } != null, "the cancelled client ended")
             assertEquals(ClientStatus.Ended(EndReason.Kicked), old.ended())
         } finally {
-            traceSink = null
             store.release.countDown()
         }
-        assertEquals("Bea", store.load()?.name, "the Welcome's save finished: ${store.load()}")
+        assertTrue(!store.releaseTimedOut, "the old client's read was released by the test")
+        assertEquals(listOf("clear", "save Bea"), store.callsSince(mark), "the cancelled Welcome's save still ran, after the clear")
+        assertEquals("Bea", store.peek()?.name, "the Welcome's save finished")
     }
 
     @Test
-    fun givenTheStoreFailsToLoad_whenTheLinkDrops_thenTheClientStillReconnects() = runBlocking<Unit> {
+    fun givenTheStoreFailsToLoad_whenTheLinkDrops_thenTheClientGoesToReconnectingAndStampsNothing() = runBlocking<Unit> {
         val store = SlowReadStore()
         val relay = Relay(host.open(bindHost = LOOPBACK)).also { relays += it }
         val c = client(store)
         c.joinedVia(relay.port)
+        val saved = store.peek()
         store.failLoad = true
         relay.closed = true
         c.dropForTest()
         withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Reconnecting } } ?: error("no reconnect: ${c.status.value}")
+        assertTrue("load failed" in store.calls, "the drop's owner check read the store: ${store.calls}")
+        assertEquals(saved, store.peek(), "an unknown owner gets no drop stamp")
     }
 
     @Test
-    fun givenTheStoreFailsToLoad_whenTheClientIsKicked_thenItStillEndsAsKicked() = runBlocking<Unit> {
+    fun givenTheStoreFailsToLoad_whenTheClientIsKicked_thenItStillEndsAsKickedAndClearsNothing() = runBlocking<Unit> {
         val store = SlowReadStore()
         val c = client(store)
         c.joinedVia(host.open(bindHost = LOOPBACK))
+        val saved = store.peek()
         store.failLoad = true
         host.kick(1)
         assertEquals(ClientStatus.Ended(EndReason.Kicked), c.ended())
+        assertTrue("load failed" in store.calls, "the end's owner check read the store: ${store.calls}")
+        assertEquals(saved, store.peek(), "an unknown owner's seat is not cleared")
     }
 
     @Test
@@ -239,6 +266,22 @@ class SeatOwnershipTest {
         c.dropForTest()
         withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Reconnecting } } ?: error("no reconnect: ${c.status.value}")
         assertTrue(store.load()?.droppedAtMs != null, "the client's own seat gets its drop time: ${store.load()}")
+    }
+
+    @Test
+    fun givenASlowOwnerCheck_whenThisClientsLinkDrops_thenTheStampIsTheDropTime() = runBlocking<Unit> {
+        val store = HookStore()
+        val relay = Relay(host.open(bindHost = LOOPBACK)).also { relays += it }
+        val c = client(store)
+        var clock = 1_000_000L
+        c.wallClock = { clock }
+        c.joinedVia(relay.port)
+        store.onLoad = { clock += 60_000 } // the owner read takes a minute
+        relay.closed = true
+        c.dropForTest()
+        withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Reconnecting } } ?: error("no reconnect: ${c.status.value}")
+        store.onLoad = {}
+        assertEquals(1_000_000L, store.load()?.droppedAtMs, "the stamp is the time of the drop, not after the store wait")
     }
 
     @Test

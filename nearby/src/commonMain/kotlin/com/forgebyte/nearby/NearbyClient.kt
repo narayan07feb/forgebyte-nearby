@@ -75,11 +75,12 @@ private val seatLock = Mutex()
  * the end: a cancel seen there keeps the seat; one from another thread after that check can still clear it. To give
  * the seat up, call [leave].
  *
- * Several clients in the app may share one [SeatStore]. A Welcome always saves (the newest Welcome wins), also when the
- * client is cancelled while it waits for another client's store call. After that, a running client stamps the drop time or clears the seat only while the store still holds the seat this client saved or
+ * Several clients in the app may share one [SeatStore]. A Welcome always saves, also when the client is cancelled while
+ * it waits for another client's store call. Saves run one at a time, so when two Welcomes arrive close together the
+ * one whose save runs last stays in the store. After that, a running client stamps the drop time or clears the seat only while the store still holds the seat this client saved or
  * resumed (the same token and room key), so an older client cannot change or erase a newer client's seat. The library
  * makes these checks and writes one at a time for all its clients; an app that writes the same store itself must not do
- * so while a client runs. When [SeatStore.load] throws, the owner is unknown: the client skips that write and goes on.
+ * so while a client runs. When [SeatStore.load] throws an [Exception], the owner is unknown: the client skips that write and goes on.
  * An expired [resume] clears the store without this check.
  */
 public class NearbyClient<M, V>(
@@ -194,18 +195,21 @@ public class NearbyClient<M, V>(
 
     /**
      * The store holds the seat [mine] names (token and room key): only then may this client change it. A load that
-     * throws leaves the owner unknown, so the write is skipped and the client goes on (reconnect or end).
+     * throws an [Exception] leaves the owner unknown, so the write is skipped and the client goes on (reconnect or end).
+     * Called under [seatLock], so it calls no trace sink.
      */
     private fun holds(mine: Pair<String, String?>?): Boolean {
         if (mine == null) return false
         val stored = try {
             seatStore.load()
-        } catch (e: Exception) {
-            trace("joiner: seat store load failed: ${e::class.simpleName}")
+        } catch (_: Exception) {
             return false
         }
         return stored?.token == mine.first && stored.fingerprint == mine.second
     }
+
+    /** Test hook: runs just before a Welcome's save waits for [seatLock]. */
+    internal var beforeWelcomeSave: () -> Unit = {}
 
     /** Wall clock in epoch ms, for the age of a kept seat; tests set it. */
     @OptIn(ExperimentalTime::class)
@@ -309,6 +313,7 @@ public class NearbyClient<M, V>(
                             saved = SavedSeat(host, port, secure.hostFingerprint, gameId, name, msg.reconnectToken)
                             // Once the Welcome is read, its save and owner finish: a cancel while another client holds
                             // the lock must not leave the new token in memory only.
+                            beforeWelcomeSave()
                             withContext(NonCancellable) {
                                 seatLock.withLock {
                                     seatStore.save(saved!!)
@@ -337,8 +342,9 @@ public class NearbyClient<M, V>(
                     val at = droppedAt ?: TimeSource.Monotonic.markNow().also {
                         droppedAt = it
                         pausedAtDrop = pausedTotal()
-                        saved?.let { seat -> // the kept seat's age
-                            seatLock.withLock { if (holds(mine)) seatStore.save(seat.copy(droppedAtMs = wallClock())) }
+                        saved?.let { seat -> // the kept seat's age, from the drop, not from the end of the lock wait
+                            val now = wallClock()
+                            seatLock.withLock { if (holds(mine)) seatStore.save(seat.copy(droppedAtMs = now)) }
                         }
                     }
                     pausedSince == null && retried(at) > retryFor
