@@ -38,10 +38,15 @@ Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `do
    join, the host swaps each run, the phone joins by discovery and then by short code. No code change. Waits for a
    slot with the Lava on the network.
 2. **Causes still UNEXPLAINED or UNVERIFIED** (see the Device test log in `docs/PLAN.md`):
-   - run 12: a joiner got no view after the start (no trace; every socket order with one or two joiners passes, so
-     what is left is transport or timing);
-   - the 267 s leave (now bounded to 10 s);
-   - the Mi A3 drops where every Mac connect timed out for about 52 s after the phone had its address back.
+   - run 12: a joiner got no view after the start. Most likely `LeaveTimingTest`'s own 10 s first-view check failing
+     under the 3 Nov load. Not reproduced on 2026-11-29 (30 rooms, with and without every test-JVM core busy: first
+     view 0 to 1 ms); a whole-Mac overload like 3 Nov cannot be recreated on the shared Mac;
+   - the 267 s leave: `leave()` is bounded by its own steps (flush 1 s, server stop 0.5 + 1 s); measured 1 to 21 ms,
+     also under load and with a frozen joiner mid-game. Not reproduced; the test cleanup timeouts cannot cut it since
+     v0.4.1 (see `docs/PLAN.md`);
+   - the Mi A3 drops where every Mac connect timed out for about 52 s after the phone had its address back. The
+     client side is cleared (back 153 to 171 ms after the port answers again, after about 20 refused tries); the rest
+     needs the device probe in the PLAN's next round.
 
 ## Parked
 
