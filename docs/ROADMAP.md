@@ -21,12 +21,15 @@ ceo picks the order of the open items.
 | v0.3.9 | 2026-11-14 | A joiner keeps its seat when a reconnect's Welcome is lost |
 | v0.3.10 | 2026-11-27 | A silent link is noticed, pause and resume stop the clocks, host IPv4 in discovery, opt-in `nearby-hotspot` |
 | v0.4.0 | 2026-11-28 | Accept and Decline check the join code under the room lock (`acceptRequest` / `declineRequest(id, checkCode)`); `acceptJoin(id)` / `declineJoin(id)` deprecated |
+| v0.4.1 | 2026-11-29 | Host `leave()` waits for `open()` and always finishes, silent client teardown (cancel the join Job), a waiting request's Leave removes it |
+| v0.4.2 | 2026-11-29 | Seat ownership: clients that share one `SeatStore` stamp or clear only the seat they saved or resumed |
+| v0.4.3 | 2026-11-29 | `leave()` while the link is down ends the client: no reconnect afterwards, own saved seat cleared, `Left` (the host is not told and keeps the seat for its window) |
 
 Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `docs/DATA-SAFETY.md`.
 
 ## Open
 
-0. **Device checks for v0.3.10 and v0.4.0 in a game test build** (PRs #62, #63 and #38, merged in #66; #69): Home,
+0. **Device checks for v0.3.10 to v0.4.3 in a game test build** (PRs #62, #63 and #38, merged in #66; #69; #71; #73; #75): Home,
    screen off and link drops on host and joiner both ways, two Android 9 to 13 hosts named `Android.local`, and a
    join approved with `acceptRequest` while the joiner's link drops and comes back. They run in the games'
    integration builds on v0.4.0. Each case needs 10 PASS in a row (30 after any failure) and two clean rounds,
