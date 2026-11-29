@@ -124,8 +124,10 @@ public class NearbyClient<M, V>(
     @Volatile private var attemptJob: Job? = null
     private val sendLock = Mutex() // seal and send in one step, so frame counters reach the host in order
     @Volatile private var leaving = false
-    /** The loop that [join], [requestJoin] or [resume] started last, so [leave] can stop it. */
+    /** The loop that [join], [requestJoin] or [resume] started (one per client, see the class KDoc), so [leave] can stop it. */
     @Volatile private var connectJob: Job? = null
+    /** The end the loop has settled on, set before its last store write, so [leave] keeps it even when it cancels there. */
+    @Volatile private var settled: EndReason? = null
     /** The seat this client saved or resumed (token and room key); only that seat may this client change in the store. */
     @Volatile private var mine: Pair<String, String?>? = null
     @Volatile private var lastSeq = 0
@@ -359,6 +361,7 @@ public class NearbyClient<M, V>(
                 if (giveUp) end = EndReason.Unreachable
             }
             end?.let {
+                settled = it
                 trace("joiner: ended $it")
                 // The seat is gone for good after a refusal, a kick or a leave. After Unreachable the host may still hold it
                 // (a bot plays it), so the token stays for a later resume (ceo, 16 Nov 2026). A join without a seat keeps it.
@@ -377,6 +380,7 @@ public class NearbyClient<M, V>(
     }.also { job ->
         // Known before the loop runs, so a leave() right after join or resume stops this loop and finds the seat.
         mine = resumeToken?.let { it to fingerprint }
+        settled = null
         connectJob = job
         job.invokeOnCompletion { http.close() } // also when the app cancels it (see the class KDoc)
         job.start()
@@ -443,7 +447,7 @@ public class NearbyClient<M, V>(
      * the link fails while the Leave goes out, the host is not told: it keeps the seat for its reconnect window (in a
      * running game a bot may play it). Either way the client stops its reconnect attempts and clears its own saved seat
      * (only while the store still holds it). This runs to the end also when the caller is cancelled meanwhile; a store
-     * call that blocks delays the return.
+     * call that blocks, or a link whose writes are stuck (until the client's ping timeout ends it), delays the return.
      */
     public suspend fun leave() {
         val job = connectJob ?: return
@@ -459,11 +463,15 @@ public class NearbyClient<M, V>(
                 } catch (_: Exception) {
                     // the link failed while closing: the end below still runs
                 }
+                // Let the loop read on until the host closes: a socket closed with unread bytes can be reset, and the
+                // host could then lose the Leave. The loop ends Left by itself here, normally well within this time.
+                withTimeoutOrNull(LEAVE_FOR) { job.join() }
             }
             job.cancelAndJoin() // no reconnect attempt runs after this
-            if (_status.value is ClientStatus.Ended) return@withContext
-            seatLock.withLock { if (holds(mine)) seatStore.clear() }
-            _status.value = ClientStatus.Ended(EndReason.Left)
+            // An end the loop chose (also one it already reported) stays; its seat write is repeated, which is harmless.
+            val end = settled ?: EndReason.Left
+            if (end != EndReason.Unreachable) seatLock.withLock { if (holds(mine)) seatStore.clear() } // as the loop does
+            _status.value = ClientStatus.Ended(end)
         }
     }
 
@@ -511,6 +519,8 @@ public class NearbyClient<M, V>(
         val RETRY_FOR = 120.seconds
         val KEPT_SEAT_FOR = 10.minutes
         val CONNECT_FOR = 5.seconds
+        /** How long [leave] lets the loop end by itself after its Leave went out, before it stops the loop. */
+        val LEAVE_FOR = 5.seconds
         val HANDSHAKE_FOR = 5.seconds
         /** How long a session that has started to close may stay open before the attempt ends (silent link). */
         val CLOSE_GRACE = 2.seconds

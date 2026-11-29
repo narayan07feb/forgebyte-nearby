@@ -151,6 +151,19 @@ class OfflineLeaveTest {
     }
 
     @Test
+    fun givenAConnectedClient_whenItLeaves_thenTheHostFreesTheSeatAtOnce() = runBlocking<Unit> {
+        val store = InMemorySeatStore()
+        val c = client(store)
+        c.join(JoinCode(LOOPBACK, host.open(bindHost = LOOPBACK), Harness.SECRET, host.fingerprint!!), "Asha")
+        withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Connected } } ?: error("not seated")
+        assertTrue(c.leaveWithin(), "leave() returned")
+        assertEquals(ClientStatus.Ended(EndReason.Left), c.status.value)
+        assertEquals(null, store.load())
+        val lobby = withTimeoutOrNull(5.seconds) { host.lobby.first { it.seats.size == 1 } }
+        assertEquals(listOf("Host"), lobby?.seats?.map { it.name }, "the host was told: the seat is gone, not kept: ${host.lobby.value}")
+    }
+
+    @Test
     fun givenARequestWaitingForTheHost_whenTheClientLeaves_thenTheRequestGoesAndTheClientEndsLeft() = runBlocking<Unit> {
         val c = client(InMemorySeatStore())
         c.requestJoin(RoomAd("k", "Den", "fake", PROTOCOL_VERSION, Harness.GAME_VERSION, 3, LOOPBACK, host.open(bindHost = LOOPBACK)), "Asha")
@@ -194,6 +207,52 @@ class OfflineLeaveTest {
         assertEquals(ClientStatus.Ended(EndReason.Kicked), c.status.value, "a client that already ended keeps its end")
     }
 
+    /** An app's store that runs [onLoad] inside each [load]. */
+    private class HookStore : SeatStore {
+        private val inner = InMemorySeatStore()
+        @Volatile var onLoad: () -> Unit = {}
+        override fun load(): SavedSeat? { onLoad(); return inner.load() }
+        override fun save(seat: SavedSeat) = inner.save(seat)
+        override fun clear() = inner.clear()
+    }
+
+    @Test
+    fun givenAKickedClientInItsLastStoreRead_whenTheAppLeavesMeanwhile_thenTheClientEndsKicked() = runBlocking<Unit> {
+        val store = HookStore()
+        val c = client(store)
+        c.join(JoinCode(LOOPBACK, host.open(bindHost = LOOPBACK), Harness.SECRET, host.fingerprint!!), "Asha")
+        withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Connected } } ?: error("not seated")
+        var call: kotlinx.coroutines.Deferred<Unit>? = null
+        store.onLoad = { // the kick's ownership read: the loop has chosen Kicked, leave() cancels it here
+            store.onLoad = {}
+            call = scope.async { c.leave() }
+            Thread.sleep(500) // the cancel lands while the read runs
+        }
+        host.kick(1)
+        withTimeoutOrNull(10.seconds) { while (call == null) delay(20) } ?: error("the end never read the store")
+        assertTrue(withTimeoutOrNull(15.seconds) { call!!.await() } != null, "leave() returned")
+        assertEquals(ClientStatus.Ended(EndReason.Kicked), c.status.value, "the end the loop had chosen stays")
+        assertEquals(null, store.load(), "a kick still clears the client's own seat")
+    }
+
+    @Test
+    fun givenTheLoopJustChoseUnreachable_whenTheAppLeavesMeanwhile_thenItEndsUnreachableAndKeepsTheSeat() = runBlocking<Unit> {
+        val store = InMemorySeatStore()
+        val o = offline(store)
+        val kept = store.load() ?: error("no seat")
+        o.c.retryFor = 1.seconds // the host stays unreachable: give up soon
+        var call: kotlinx.coroutines.Deferred<Unit>? = null
+        traceSink = { if (it == "joiner: ended ${EndReason.Unreachable}" && call == null) { call = scope.async { o.c.leave() }; Thread.sleep(500) } }
+        try {
+            withTimeoutOrNull(15.seconds) { while (call == null) delay(20) } ?: error("the loop never chose Unreachable")
+            assertTrue(withTimeoutOrNull(15.seconds) { call!!.await() } != null, "leave() returned")
+        } finally {
+            traceSink = null
+        }
+        assertEquals(ClientStatus.Ended(EndReason.Unreachable), o.c.status.value, "the end the loop had chosen stays")
+        assertEquals(kept, store.load(), "Unreachable keeps the seat for a later resume")
+    }
+
     @Test
     fun givenAnUnreachableEnd_whenTheAppCallsLeave_thenItStaysUnreachableAndKeepsTheSeat() = runBlocking<Unit> {
         val store = InMemorySeatStore()
@@ -226,7 +285,7 @@ class OfflineLeaveTest {
         c.resume(seat)
         assertTrue(c.leaveWithin(), "leave() returned")
         assertEquals(ClientStatus.Ended(EndReason.Left), c.status.value)
-        assertEquals(null, store.load(), "the seat this client resumed is cleared, even before its loop ran")
+        assertEquals(null, store.load(), "the seat this client resumed is cleared")
     }
 
     @Test
