@@ -22,12 +22,13 @@ ceo picks the order of the open items.
 | v0.3.10 | 2026-11-27 | A silent link is noticed, pause and resume stop the clocks, host IPv4 in discovery, opt-in `nearby-hotspot` |
 | v0.4.0 | 2026-11-28 | Accept and Decline check the join code under the room lock (`acceptRequest` / `declineRequest(id, checkCode)`); `acceptJoin(id)` / `declineJoin(id)` deprecated |
 | v0.4.1 | 2026-11-29 | Host `leave()` waits for `open()` and always finishes, silent client teardown (cancel the join Job), a waiting request's Leave removes it |
+| v0.4.2 | 2026-11-29 | Seat ownership: clients that share one `SeatStore` stamp or clear only the seat they saved or resumed |
 
 Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `docs/DATA-SAFETY.md`.
 
 ## Open
 
-0. **Device checks for v0.3.10, v0.4.0 and v0.4.1 in a game test build** (PRs #62, #63 and #38, merged in #66; #69; #71): Home,
+0. **Device checks for v0.3.10 to v0.4.2 in a game test build** (PRs #62, #63 and #38, merged in #66; #69; #71; #73): Home,
    screen off and link drops on host and joiner both ways, two Android 9 to 13 hosts named `Android.local`, and a
    join approved with `acceptRequest` while the joiner's link drops and comes back. They run in the games'
    integration builds on v0.4.0. Each case needs 10 PASS in a row (30 after any failure) and two clean rounds,
@@ -35,7 +36,10 @@ Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `do
 1. **Device round: two phones and the Mac in one room.** One phone hosts a 3-seat room, the other phone and the Mac
    join, the host swaps each run, the phone joins by discovery and then by short code. No code change. Waits for a
    slot with the Lava on the network.
-2. **Causes still UNEXPLAINED or UNVERIFIED** (see the Device test log in `docs/PLAN.md`):
+2. **`NearbyClient.leave()` while the link is down** (the offline-leave races, cut out of v0.4.1): today a `leave()`
+   during a drop sends nothing, and the app must cancel the join Job and clear its saved seat (see the `leave()` KDoc).
+   Next code PR, through the same fresh-review loop.
+3. **Causes still UNEXPLAINED or UNVERIFIED** (see the Device test log in `docs/PLAN.md`):
    - run 12: a joiner got no view after the start (no trace; every socket order with one or two joiners passes, so
      what is left is transport or timing);
    - the 267 s leave (now bounded to 10 s);
