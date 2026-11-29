@@ -270,8 +270,9 @@ never answers ends `Unreachable` with only commitments sent. Each connect and ea
 Every leave step is now traced (room closed sent, writers flushed, server stopped) and `LeaveTimingTest` times 20
 leaves with two joiners mid-game per run: about 800 leaves over 41 full-suite runs, worst 20 ms; Ktor's CIO stop is
 bounded (grace 500 ms + timeout 1 s). **UNEXPLAINED**: the Mac was heavily loaded that day (one adb tap took 28 min
-at 12:15), so CPU starvation during a full-suite run is the working guess (ceo). The loopback cleanup is bounded to
-10 s and prints the leave timeline if it ever hangs; the sample host logs how long leave takes on a phone.
+at 12:15), so CPU starvation during a full-suite run is the working guess (ceo). The sample host logs how long leave
+takes on a phone. Since v0.4.1 `leave()` runs NonCancellable, so the tests' `withTimeoutOrNull(10.seconds) { leave() }`
+cleanups no longer cut it (see the 2026-11-29 entry).
 
 **2026-11-03, first-connect flake on the Mac: root cause.** The trace recorder caught a test client getting HTTP 404
 from `127.0.0.1:<port>`: a JetBrains process listened on loopback at the same random port our host had bound on
@@ -279,6 +280,23 @@ from `127.0.0.1:<port>`: a JetBrains process listened on loopback at the same ra
 Fixed in the tests: `NearbyHost.open(port, bindHost)` and test hosts bind `127.0.0.1`. Not a phone risk on Android
 (joiners dial the host's Wi-Fi IP, and Linux refuses a specific-IP bind on a port held by `0.0.0.0`); iOS follows BSD
 rules like macOS, so recheck in week 3.
+
+**2026-11-29, the UNEXPLAINED causes again (Mac, JVM, no phone).** A day probe (not committed) measured, on main 9aa0290
+plus #75:
+- First view after `startGame` and `host.leave()`, 2 joiners, 15 rooms idle and 15 with twice as many busy threads as
+  cores in the test JVM: first view 0 to 1 ms, leave 1 to 15 ms idle and 1 to 5 ms loaded. Run 12's message matches
+  `LeaveTimingTest`'s own check ("got no view" after 10 s), so run 12 was most likely that check under the 3 Nov
+  whole-Mac overload. Busy cores inside one JVM do not reproduce it; a whole-Mac overload is not recreated on the
+  shared Mac. Still **UNEXPLAINED**, now bounded: 30 rooms, no miss.
+- `host.leave()` with one joiner behind a frozen link (socket open, nothing moves) 3 s into a bot game: 6 to 21 ms over
+  5 rounds. `leave()` is bounded by its own steps: the room lock, the writer flush (1 s), the server stop (grace 0.5 s
+  + timeout 1 s); only a wait for an `open()` still running has no bound. The 267 s stays **UNEXPLAINED**; nothing on
+  this code reproduces more than 21 ms.
+- Note: since v0.4.1 `leave()` runs NonCancellable, so the 11 test cleanups written as
+  `withTimeoutOrNull(10.seconds) { host.leave() }` cannot cut it; the bound is the one inside `leave()`.
+- Reconnect after about 20 refused attempts (20 s with the port closing every connection), 5 rounds: the client was
+  Connected again 153 to 171 ms after the port answered. So the Mi A3 52 s gap is not the client's retry logic; it is
+  on the phone or network side, for the device probe below (ARP, ping and TCP every 2 s). Stays **UNVERIFIED**.
 
 **Orphan seat (evidence, 2026-11-03).** `CutBeforeWelcomeTest` cuts the first socket after the host seated the
 joiner and before the Welcome arrives: the joiner retries without a token and is seated again, leaving
