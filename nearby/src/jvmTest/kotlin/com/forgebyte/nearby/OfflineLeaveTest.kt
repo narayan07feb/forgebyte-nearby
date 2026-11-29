@@ -170,12 +170,12 @@ class OfflineLeaveTest {
         withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isNotEmpty() } } ?: error("no request")
         assertTrue(c.leaveWithin(), "leave() returned")
         assertEquals(ClientStatus.Ended(EndReason.Left), c.status.value)
-        assertTrue(withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isEmpty() } } != null, "the host was told: the request is gone")
+        assertTrue(withTimeoutOrNull(10.seconds) { host.joinRequests.first { it.isEmpty() } } != null, "the request is gone")
         assertEquals(listOf("Host"), host.lobby.value.seats.map { it.name })
     }
 
     @Test
-    fun givenTheLinkIsDown_whenLeaveIsCalledTwiceAtOnce_thenBothReturnAndTheClientEndsLeft() = runBlocking<Unit> {
+    fun givenTheLinkIsDown_whenLeaveIsCalledTwice_thenBothReturnAndTheClientEndsLeft() = runBlocking<Unit> {
         val store = InMemorySeatStore()
         val c = offline(store).c
         val a = scope.async { c.leave() }
@@ -220,17 +220,20 @@ class OfflineLeaveTest {
     fun givenAKickedClientInItsLastStoreRead_whenTheAppLeavesMeanwhile_thenTheClientEndsKicked() = runBlocking<Unit> {
         val store = HookStore()
         val c = client(store)
-        c.join(JoinCode(LOOPBACK, host.open(bindHost = LOOPBACK), Harness.SECRET, host.fingerprint!!), "Asha")
+        val job = c.join(JoinCode(LOOPBACK, host.open(bindHost = LOOPBACK), Harness.SECRET, host.fingerprint!!), "Asha")
         withTimeoutOrNull(10.seconds) { c.status.first { it == ClientStatus.Connected } } ?: error("not seated")
         var call: kotlinx.coroutines.Deferred<Unit>? = null
+        var cancelSeen = false
         store.onLoad = { // the kick's ownership read: the loop has chosen Kicked, leave() cancels it here
             store.onLoad = {}
             call = scope.async { c.leave() }
             Thread.sleep(500) // the cancel lands while the read runs
+            cancelSeen = job.isCancelled
         }
         host.kick(1)
         withTimeoutOrNull(10.seconds) { while (call == null) delay(20) } ?: error("the end never read the store")
         assertTrue(withTimeoutOrNull(15.seconds) { call!!.await() } != null, "leave() returned")
+        assertTrue(cancelSeen, "leave() cancelled the loop inside its last store read")
         assertEquals(ClientStatus.Ended(EndReason.Kicked), c.status.value, "the end the loop had chosen stays")
         assertEquals(null, store.load(), "a kick still clears the client's own seat")
     }
@@ -242,13 +245,21 @@ class OfflineLeaveTest {
         val kept = store.load() ?: error("no seat")
         o.c.retryFor = 1.seconds // the host stays unreachable: give up soon
         var call: kotlinx.coroutines.Deferred<Unit>? = null
-        traceSink = { if (it == "joiner: ended ${EndReason.Unreachable}" && call == null) { call = scope.async { o.c.leave() }; Thread.sleep(500) } }
+        var cancelSeen = false
+        traceSink = {
+            if (it == "joiner: ended ${EndReason.Unreachable}" && call == null) {
+                call = scope.async { o.c.leave() }
+                Thread.sleep(500) // the cancel lands before the loop reports its end
+                cancelSeen = o.job.isCancelled
+            }
+        }
         try {
             withTimeoutOrNull(15.seconds) { while (call == null) delay(20) } ?: error("the loop never chose Unreachable")
             assertTrue(withTimeoutOrNull(15.seconds) { call!!.await() } != null, "leave() returned")
         } finally {
             traceSink = null
         }
+        assertTrue(cancelSeen, "leave() cancelled the loop right after it chose Unreachable")
         assertEquals(ClientStatus.Ended(EndReason.Unreachable), o.c.status.value, "the end the loop had chosen stays")
         assertEquals(kept, store.load(), "Unreachable keeps the seat for a later resume")
     }

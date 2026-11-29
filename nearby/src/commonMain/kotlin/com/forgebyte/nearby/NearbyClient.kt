@@ -307,6 +307,7 @@ public class NearbyClient<M, V>(
                         PROTOCOL_VERSION, gameId, gameVersion, name, secret.takeIf { token == null }, token,
                         joinId = joinId.takeIf { token == null },
                     )
+                    if (leaving) return@webSocket // leave() came first: no Hello may seat this client again
                     send(hello)
                     // A code join waits only when the host says so (HostMsg.Waiting).
                     if (hello.roomSecret == null && token == null) _status.value = ClientStatus.WaitingForHost
@@ -440,14 +441,15 @@ public class NearbyClient<M, V>(
     /**
      * Gives the seat up and ends this client with [EndReason.Left]. It returns once the client has ended; a client that
      * has already ended (kicked, refused, unreachable, left), or never joined, keeps its state, and this call changes
-     * nothing.
+     * nothing. After [EndReason.Unreachable] the saved seat stays for a later [resume]; to give it up, clear the store.
      *
      * With a working link the host is told and frees the seat at once (not in the short moment after a reconnect's key
      * exchange and before its Hello: the host ignores a Leave there). While the link is down (Reconnecting), or when
      * the link fails while the Leave goes out, the host is not told: it keeps the seat for its reconnect window (in a
      * running game a bot may play it). Either way the client stops its reconnect attempts and clears its own saved seat
-     * (only while the store still holds it). This runs to the end also when the caller is cancelled meanwhile; a store
-     * call that blocks, or a link whose writes are stuck (until the client's ping timeout ends it), delays the return.
+     * (only while the store still holds it). This runs to the end also when the caller is cancelled meanwhile. After a
+     * Leave went out it waits up to 5 s for the link to end; a store call that blocks, or a link whose writes are stuck
+     * (until the client's ping timeout ends it), delays the return further.
      */
     public suspend fun leave() {
         val job = connectJob ?: return
