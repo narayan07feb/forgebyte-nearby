@@ -41,6 +41,10 @@ Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `do
    - run 12: a joiner got no view after the start. Most likely `LeaveTimingTest`'s own 10 s first-view check failing
      under the 3 Nov load. Not reproduced on 2026-11-29 (30 rooms, with and without every test-JVM core busy: first
      view 0 to 1 ms); a whole-Mac overload like 3 Nov cannot be recreated on the shared Mac;
+     2026-12-11: reproduced on the Linux test server (forgebyte-1, 2 arm64 cores, JDK 21): main 23bf6f3 fails
+     `givenJoinersMidGame_whenHostLeaves_thenLeaveIsQuickEveryTime` 5 of 5 runs, also with that test alone
+     ("P1 got no view" after 10 s, while join and key exchange took about 16 ms in its timeline), so not load.
+     Open: find why the first view never comes on Linux. Until then the nearby unit tests on that server are red;
    - the 267 s leave: `leave()` is bounded by its own steps (flush 1 s, server stop 0.5 + 1 s); measured 1 to 21 ms,
      also under load and with a frozen joiner mid-game. Not reproduced; the test cleanup timeouts cannot cut it since
      v0.4.1 (see `docs/PLAN.md`);
