@@ -45,6 +45,8 @@ Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `do
      `givenJoinersMidGame_whenHostLeaves_thenLeaveIsQuickEveryTime` 5 of 5 runs, also with that test alone
      ("P1 got no view" after 10 s, while join and key exchange took about 16 ms in its timeline), so not load.
      Open: find why the first view never comes on Linux. Until then the nearby unit tests on that server are red;
+     same server, same commit: `CutBeforeWelcomeTest` (two retry-before-the-answer tests, "a new id only after a
+     dropped same-code retry: 2 connections") failed in 1 of 3 full runs (flaky, not yet looked at);
    - the 267 s leave: `leave()` is bounded by its own steps (flush 1 s, server stop 0.5 + 1 s); measured 1 to 21 ms,
      also under load and with a frozen joiner mid-game. Not reproduced; the test cleanup timeouts cannot cut it since
      v0.4.1 (see `docs/PLAN.md`);
