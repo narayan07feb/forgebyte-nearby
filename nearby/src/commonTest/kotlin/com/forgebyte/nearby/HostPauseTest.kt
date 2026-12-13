@@ -3,6 +3,7 @@ package com.forgebyte.nearby
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -242,5 +243,88 @@ class HostPauseTest {
         h.now = 3_000
         h.room.resume()
         assertEquals(13_000L, h.room.nextWakeAt)
+    }
+
+    private fun timedWithA(): Harness<FakeState, FakeMove, FakeView> =
+        Harness(FakeGame(), Harness.config(turnTimeoutMs = 10_000)).apply {
+            hello("a"); room.onMessage("a", ClientMsg.Ready(true)); room.start(seed = 3) // seat 0 moves first
+        }
+
+    private fun List<RoomOutput>.viewMsgs(conn: String) = to(conn).filterIsInstance<HostMsg.View>()
+
+    @Test // PR-17: a move while the host is away starts the next turn's clock at the pause, not at the move
+    fun givenHostPaused_whenJoinerMovesFiftySecondsIn_thenNextTurnGetsTheFullTimeFromTheResume() {
+        val h = timedWithA()
+        h.now = 1_000
+        h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) // seat 1's turn
+        h.now = 2_000
+        h.room.pause()
+        h.now = 50_000
+        val out = h.room.onMessage("a", move(h.room.state!!.hands[1].first())) // seat 0's turn, while paused
+        assertEquals(0, h.room.state!!.turn)
+        assertNull(out.viewMsgs("a").last().turn, "a countdown was sent while the host was away")
+        h.now = 62_000
+        h.room.resume()
+        assertEquals(72_000L, h.room.nextWakeAt, "the pause was added to a clock that started during it")
+        h.now = 71_999
+        h.room.tick()
+        assertEquals(0, h.room.state!!.turn)
+        h.now = 72_000
+        h.room.tick()
+        assertEquals(1, h.room.state!!.turn, "the timer played once the full time after the resume ran out")
+    }
+
+    @Test // PR-18: a bot move planned while the host is away waits its delay from the resume, not more
+    fun givenHostPaused_whenJoinerMoveMakesABotsTurn_thenTheBotMovesOneDelayAfterTheResume() {
+        val h = Harness(FakeGame(), Harness.config(botDelayMs = 1_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot(); h.room.start(seed = 3)
+        h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) // seat 1's turn
+        h.room.pause()
+        h.now = 30_000
+        h.room.onMessage("a", move(h.room.state!!.hands[1].first())) // the bot's turn, planned while paused
+        assertEquals(2, h.room.state!!.turn)
+        h.now = 60_000
+        h.room.resume()
+        assertEquals(61_000L, h.room.nextWakeAt, "the pause was added to a bot delay that started during it")
+        h.now = 61_000
+        h.room.tick()
+        assertEquals(0, h.room.state!!.turn, "the bot did not move one delay after the resume")
+    }
+
+    @Test // PR-19: a join request that comes in while the host is away gets its full time from the resume
+    fun givenHostPaused_whenAJoinRequestComesIn_thenItTimesOutOneTimeoutAfterTheResume() {
+        val h = Harness(FakeGame(), Harness.config(approveCodeJoins = true))
+        h.now = 5_000
+        h.room.pause()
+        h.now = 50_000
+        h.request("a")
+        h.now = 100_000
+        h.room.resume()
+        assertEquals(100_000 + Harness.REQUEST_TIMEOUT, h.room.nextWakeAt)
+    }
+
+    @Test // PR-20: the clock on every screen stops at the pause and restarts with the time it had left at the resume
+    fun givenTurnClockRunning_whenHostPausesAndResumes_thenViewsHideTheClockThenSendTheTimeLeft() {
+        val h = timedWithA()
+        h.now = 4_000
+        val paused = h.room.pause()
+        val stop = paused.viewMsgs("a").single()
+        assertNull(stop.turn, "the joiner's countdown kept running while the host was away")
+        assertNull(paused.viewMsgs(HOST_CONN).single().turn)
+        assertTrue(h.room.pause().viewMsgs("a").isEmpty(), "a second pause sent the view again")
+        h.now = 50_000
+        val resumed = h.room.resume()
+        val go = resumed.viewMsgs("a").single()
+        assertEquals(TurnInfo(seat = 0, endsInMs = 6_000), go.turn)
+        assertEquals(TurnInfo(seat = 0, endsInMs = 6_000), resumed.viewMsgs(HOST_CONN).single().turn)
+        // A client keeps only a view with a newer seq, so each resend must carry one.
+        assertTrue(stop.seq > 1 && go.seq > stop.seq, "seq did not grow: start 1, pause ${stop.seq}, resume ${go.seq}")
+    }
+
+    @Test // PR-21: without a running clock, pause and resume send the lobby only
+    fun givenNoTurnClock_whenHostPausesAndResumes_thenNoViewIsSent() {
+        startWithA()
+        assertTrue(room.pause().viewMsgs("a").isEmpty())
+        assertTrue(room.resume().viewMsgs("a").isEmpty())
     }
 }

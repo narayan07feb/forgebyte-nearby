@@ -227,6 +227,33 @@ class LoopbackTest {
         }
     }
 
+    @Test // PR-20 end to end: the joiner's and the host's countdown stop at the pause and come back at the resume
+    fun givenTurnTimer_whenHostPausesAndResumes_thenJoinerAndHostClocksStopThenRestart() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 20_000), scope)
+        try {
+            withTimeout(20.seconds) {
+                val port = timed.open(bindHost = LOOPBACK)
+                val c = client()
+                c.join(JoinCode("127.0.0.1", port, Harness.SECRET, timed.fingerprint!!), "Asha")
+                c.status.first { it == ClientStatus.Connected }
+                c.ready(true)
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                c.turnTimer.first { it != null }
+                timed.pause()
+                c.turnTimer.first { it == null }
+                assertEquals(null, timed.turnTimer.value, "the host's own countdown kept running")
+                timed.resume()
+                val back = c.turnTimer.first { it != null }!!
+                assertEquals(0, back.seat)
+                assertTrue(back.remaining > 15.seconds, "the time left was not kept: ${back.remaining}")
+                assertEquals(0, timed.turnTimer.value!!.seat)
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
     @Test
     fun givenJoinCode_whenParsed_thenRoundTripsAndJunkIsNull() {
         val code = JoinCode("192.168.1.7", 40123, "abc", "0123456789abcdef")
