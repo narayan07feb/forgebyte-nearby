@@ -3,6 +3,7 @@ package com.forgebyte.nearby
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -326,5 +327,28 @@ class HostPauseTest {
         startWithA()
         assertTrue(room.pause().viewMsgs("a").isEmpty())
         assertTrue(room.resume().viewMsgs("a").isEmpty())
+    }
+
+    @Test // PR-22: a view resent for the clock is not a game change, so a wrong move picked before it is not "too late"
+    fun givenPausedAndResumed_whenAMovePickedBeforeThePauseFails_thenTheGamesOwnReasonNotTooLate() {
+        val h = timedWithA() // seq 1, seat 0's turn
+        h.room.pause()
+        h.room.resume()
+        val out = h.room.onMessage("a", move(h.room.state!!.hands[1].first()).copy(seenSeq = 1))
+        assertEquals("Not your turn.", assertIs<HostMsg.MoveRejected>(out.to("a").last()).message)
+    }
+
+    @Test // PR-23: a clock that stops because the game has no move to play for the seat is dropped on every screen
+    fun givenTurnClock_whenTheDueMoveIsNotPlayable_thenEveryViewDropsTheClock() {
+        val noBot = object : FakeGame() { override fun botMove(state: FakeState, seat: Int): FakeMove? = null }
+        val h = Harness(noBot, Harness.config(turnTimeoutMs = 10_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.start(seed = 3)
+        h.now = 10_000
+        val out = h.room.tick()
+        val stop = out.viewMsgs("a").single()
+        assertNull(stop.turn)
+        assertTrue(stop.seq > 1)
+        assertNull(out.viewMsgs(HOST_CONN).single().turn)
+        assertEquals(null, h.room.nextWakeAt)
     }
 }

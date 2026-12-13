@@ -105,6 +105,7 @@ public class Room<S, M, V>(
     private var nextRequest = 1
     private var out = mutableListOf<RoomOutput>()
     private var seq = 0
+    private var gameSeq = 0 // the seq of the last game change; a view resent for the clock alone does not move it
 
     // What is due in a game: the bots' planned move at [botAt] (chosen once, against the current state), and the
     // human [turnSeat]'s deadline. Both can run at once (a bot may plan a catch during a human's turn).
@@ -182,7 +183,10 @@ public class Room<S, M, V>(
 
     /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
     private fun resendTurnClock() {
-        if (turnDeadline == null) return
+        if (turnDeadline != null) resendViews()
+    }
+
+    private fun resendViews() {
         seq++
         seats.indices.forEach(::sendView)
     }
@@ -430,7 +434,7 @@ public class Room<S, M, V>(
                 advance(mover = seat)
             },
             onFailure = {
-                if (seenSeq != null && seenSeq < seq) {
+                if (seenSeq != null && seenSeq < gameSeq) {
                     // Legal on the screen the player saw, but someone else moved first: say so and show the table now.
                     reject(seat, TOO_LATE)
                     sendView(seat)
@@ -555,7 +559,9 @@ public class Room<S, M, V>(
             trace("room: due move for seat $seat was not playable; stopping the clock")
             plan = null
             botAt = null
+            val clockShown = turnDeadline != null
             turnDeadline = null
+            if (clockShown) resendViews() // every screen drops the countdown that will not run out
             return
         }
         state = next
@@ -579,6 +585,7 @@ public class Room<S, M, V>(
     private fun changed() {
         val s = state ?: return
         seq++
+        gameSeq = seq
         if (game.isOver(s)) phase = Phase.OVER
         seats.indices.forEach(::sendView)
         broadcastLobby()

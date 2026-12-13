@@ -150,8 +150,8 @@ public class NearbyClient<M, V>(
 
     private val _turnTimer = MutableStateFlow<TurnTimer?>(null)
     /**
-     * The running turn clock (whose turn, time left) for a countdown; null while bots play, while the host is paused, or
-     * with no timer.
+     * The running turn clock (whose turn, time left) for a countdown; null while bots play, while the host is paused
+     * (hosts from v0.4.4; an older host leaves the last clock running), or with no timer.
      */
     public val turnTimer: StateFlow<TurnTimer?> = _turnTimer.asStateFlow()
 

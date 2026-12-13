@@ -79,8 +79,10 @@ public sealed interface HostMsg {
     public data class LobbyUpdate(val lobby: Lobby) : HostMsg
 
     /**
-     * The game as this seat may see it. [seq] grows by one with every change, so a client can drop stale views.
-     * [turn] is set while a player's turn clock runs (null for bots, a finished game or a room without a timer).
+     * The game as this seat may see it. [seq] grows by one with every change, so a client can drop stale views. The
+     * host also resends the view with a new [seq] when only the clock changed (a pause, a resume, a clock that stopped).
+     * [turn] is set while a player's turn clock runs (null for bots, a finished game, a room without a timer, or, from
+     * v0.4.4 hosts, while the host is paused).
      */
     @Serializable
     @SerialName("view")
