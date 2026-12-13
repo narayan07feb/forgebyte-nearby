@@ -177,20 +177,34 @@ public class Room<S, M, V>(
     public val isPaused: Boolean get() = pausedAt != null
     private var pausedAt: Long? = null
 
+    /** The room's time: it stands still at the pause, so a clock set while paused starts there and [resume] shifts it. */
+    private fun roomNow() = pausedAt ?: clock()
+
+    /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
+    private fun resendTurnClock() {
+        if (turnDeadline == null) return
+        seq++
+        seats.indices.forEach(::sendView)
+    }
+
     /**
      * The host's app went to the background or its screen turned off (ceo, 16 Nov 2026): the whole room clock stops.
      * No joiner is freed or put to a bot, no turn runs out, no bot moves and no join request times out while the host
-     * itself is away, and joiners see the host's seat as not connected.
+     * itself is away, and joiners see the host's seat as not connected. Views sent while paused carry no turn clock, so
+     * no screen counts down. A turn, a bot move or a join request that starts while paused gets its full time from the
+     * [resume].
      */
     public fun pause(): List<RoomOutput> = step {
         if (isPaused) return@step
         pausedAt = clock()
+        resendTurnClock()
         broadcastLobby()
     }
 
     /**
      * The host is back: the turn deadline, a planned bot move and each join request keep the time they had left, and
-     * every away seat gets a fresh full reconnect window from now. Without a [pause], nothing changes.
+     * every away seat gets a fresh full reconnect window from now. Every seat gets its view again with the time left.
+     * Without a [pause], nothing changes.
      */
     public fun resume(): List<RoomOutput> = step {
         val at = pausedAt ?: return@step
@@ -201,6 +215,7 @@ public class Room<S, M, V>(
         botAt = botAt?.plus(paused)
         pending.forEach { it.at += paused }
         seats.forEach { if (it.droppedAt != null) it.droppedAt = now }
+        resendTurnClock()
         broadcastLobby()
     }
 
@@ -348,7 +363,7 @@ public class Room<S, M, V>(
             if (pending.size >= config.maxPendingRequests) {
                 return refuse(conn, RefuseReason.TOO_MANY_REQUESTS, "The host has too many requests. Try again soon.")
             }
-            pending += Pending(nextRequest++, conn, cleanName(h.name, seats.size), clock(), checkCodeOf(conn), h.joinId)
+            pending += Pending(nextRequest++, conn, cleanName(h.name, seats.size), roomNow(), checkCodeOf(conn), h.joinId)
             if (h.roomSecret != null) out += RoomOutput.Send(conn, HostMsg.Waiting) // a code joiner expects a seat
             return
         }
@@ -504,7 +519,7 @@ public class Room<S, M, V>(
         val bots = botSeats()
         if (bots.isNotEmpty() && config.botDelayMs > 0) {
             plan = game.nextBotMove(s, bots, seats.size)?.takeIf { it.seat in bots }
-            if (plan != null) botAt = clock() + config.botDelayMs
+            if (plan != null) botAt = roomNow() + config.botDelayMs
         }
         val human = game.currentSeat(s, seats.size)?.takeIf { it in seats.indices && seats[it].kind != SeatKind.BOT }
         when {
@@ -514,7 +529,7 @@ public class Room<S, M, V>(
             }
             human != turnSeat || turnDeadline == null || restartClockFor == human -> {
                 turnSeat = human
-                turnDeadline = clock() + config.turnTimeoutMs
+                turnDeadline = roomNow() + config.turnTimeoutMs
             }
         }
     }
@@ -572,7 +587,7 @@ public class Room<S, M, V>(
     private fun sendView(seat: Int) {
         val conn = seats[seat].conn ?: return
         val view = NearbyProtocol.json.encodeToJsonElement(game.viewSerializer, game.viewFor(state ?: return, seat))
-        val turn = turnDeadline?.let { TurnInfo(turnSeat!!, (it - clock()).coerceAtLeast(0)) }
+        val turn = turnDeadline?.takeUnless { isPaused }?.let { TurnInfo(turnSeat!!, (it - clock()).coerceAtLeast(0)) }
         out += RoomOutput.Send(conn, HostMsg.View(seq, view, turn))
     }
 

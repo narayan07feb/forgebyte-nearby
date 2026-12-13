@@ -149,7 +149,10 @@ public class NearbyClient<M, V>(
     public val seqView: StateFlow<SeqView<V>?> = _seqView.asStateFlow()
 
     private val _turnTimer = MutableStateFlow<TurnTimer?>(null)
-    /** The running turn clock (whose turn, time left) for a countdown; null while bots play or with no timer. */
+    /**
+     * The running turn clock (whose turn, time left) for a countdown; null while bots play, while the host is paused, or
+     * with no timer.
+     */
     public val turnTimer: StateFlow<TurnTimer?> = _turnTimer.asStateFlow()
 
     private val _checkCode = MutableStateFlow<String?>(null)

@@ -84,7 +84,10 @@ public class NearbyHost<S, M, V>(
     public val joinRequests: StateFlow<List<JoinRequest>> = _joinRequests.asStateFlow()
 
     private val _turnTimer = MutableStateFlow<TurnTimer?>(null)
-    /** The running turn clock (any seat's), for the host's countdown; null while bots play or with no timer. */
+    /**
+     * The running turn clock (any seat's), for the host's countdown; null while bots play, while the host is paused, or
+     * with no timer.
+     */
     public val turnTimer: StateFlow<TurnTimer?> = _turnTimer.asStateFlow()
 
     private val _rejections = MutableSharedFlow<String>(extraBufferCapacity = 8)
