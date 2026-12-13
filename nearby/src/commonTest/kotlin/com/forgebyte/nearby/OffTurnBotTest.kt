@@ -125,6 +125,25 @@ class OffTurnBotTest {
         assertEquals(TurnInfo(seat = 0, endsInMs = 5_000), after.to("a").filterIsInstance<HostMsg.View>().last().turn)
     }
 
+    @Test // the turn clock and the bots' plan are two things: when the game has no move for the human, only the clock stops
+    fun givenBotPlanPending_whenTheTurnTimerHasNoMoveForTheHuman_thenOnlyTheClockStopsAndTheCatchStillComes() {
+        val noHumanMove = object : NearbyGame<SnapState, SnapMove, SnapView> by SnapGame() {
+            override fun botMove(state: SnapState, seat: Int): SnapMove? = null
+        }
+        val t = (1L..500L).firstNotNullOf { seed ->
+            val h = Harness(noHumanMove, Harness.config(botDelayMs = 1_000, turnTimeoutMs = 500))
+            h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot()
+            Table(h).also { it.track(h.room.start(seed)) }.takeIf { it.state.hands[0].any(SnapGame::even) }
+        }
+        t.hostOpensSnap() // seat 1's clock ends at 500, the bot's catch is planned for 1 000
+        val stop = t.at(500)
+        assertEquals(1, t.state.turn, "nothing was played for seat 1")
+        assertNull(stop.to("a").filterIsInstance<HostMsg.View>().last().turn, "the stopped clock stayed on screen")
+        assertEquals(1_000L, t.room.nextWakeAt, "the bots' plan was dropped with the clock")
+        t.at(1_000)
+        assertEquals(listOf(0, 0, 1), t.state.snaps)
+    }
+
     @Test
     fun givenBotPlanPending_whenTheTurnTimerPlaysForAHuman_thenThePlanIsReplaced() {
         // Seat 1's clock (500) runs out before the bot's planned catch (1 000); its auto-move is an odd card, so the

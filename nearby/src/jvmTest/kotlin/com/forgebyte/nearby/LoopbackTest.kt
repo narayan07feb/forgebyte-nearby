@@ -231,8 +231,8 @@ class LoopbackTest {
     fun givenTurnTimer_whenHostPausesAndResumes_thenJoinerAndHostClocksStopThenRestart() = runBlocking<Unit> {
         val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 60_000), scope) // far past the 20 s test limit
         try {
+            val port = timed.open(bindHost = LOOPBACK) // not under the timeout: a cancelled open() may leave its listener
             withTimeout(20.seconds) {
-                val port = timed.open(bindHost = LOOPBACK)
                 val c = client()
                 c.join(JoinCode("127.0.0.1", port, Harness.SECRET, timed.fingerprint!!), "Asha")
                 c.status.first { it == ClientStatus.Connected }
@@ -248,6 +248,30 @@ class LoopbackTest {
                 assertEquals(0, back.seat)
                 assertTrue(back.remaining > 30.seconds, "the time left was not kept: ${back.remaining}")
                 assertEquals(0, timed.turnTimer.value!!.seat)
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // a dropped link may miss a pause: the joiner shows no countdown until the host's view after the reconnect
+    fun givenTurnTimer_whenJoinerLinkDropsAndComesBack_thenNoCountdownWhileDownThenTheHostsClockAgain() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 60_000), scope)
+        try {
+            val port = timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                val c = client()
+                c.join(JoinCode("127.0.0.1", port, Harness.SECRET, timed.fingerprint!!), "Asha")
+                c.status.first { it == ClientStatus.Connected }
+                c.ready(true)
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                c.turnTimer.first { it != null }
+                c.dropForTest()
+                c.turnTimer.first { it == null }
+                c.status.first { it == ClientStatus.Connected }
+                val back = c.turnTimer.first { it != null }!! // the same seq as before the drop, so freshLink let it in
+                assertEquals(0, back.seat)
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")

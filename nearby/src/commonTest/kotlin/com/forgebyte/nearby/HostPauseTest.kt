@@ -333,9 +333,15 @@ class HostPauseTest {
     fun givenPausedAndResumed_whenAMovePickedBeforeThePauseFails_thenTheGamesOwnReasonNotTooLate() {
         val h = timedWithA() // seq 1, seat 0's turn
         h.room.pause()
-        h.room.resume()
+        val resumedSeq = h.room.resume().viewMsgs("a").single().seq
         val out = h.room.onMessage("a", move(h.room.state!!.hands[1].first()).copy(seenSeq = 1))
         assertEquals("Not your turn.", assertIs<HostMsg.MoveRejected>(out.to("a").last()).message)
+        // A real game change after it still makes a move picked on the resumed view late.
+        h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) // seat 1's turn now
+        h.room.onMessage("a", move(h.room.state!!.hands[1].first())) // seat 0's turn again
+        val late = h.room.onMessage("a", move(h.room.state!!.hands[1].first()).copy(seenSeq = resumedSeq))
+        assertEquals("Too late, another player already did that.", assertIs<HostMsg.MoveRejected>(late.to("a").first()).message)
+        assertTrue(late.viewMsgs("a").isNotEmpty(), "no current view with the late answer")
     }
 
     @Test // PR-23: a clock that stops because the game has no move to play for the seat is dropped on every screen

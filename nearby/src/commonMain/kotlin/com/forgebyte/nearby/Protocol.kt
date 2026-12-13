@@ -157,8 +157,9 @@ public object NearbyProtocol {
 }
 
 /**
- * A view with the seq the host gave it. A screen that draws [view] passes [seq] to `move`, so a move picked on a view
- * that has since been replaced gets "Too late" plus the current view, and not the game's own error.
+ * A view with the seq the host gave it. A screen that draws [view] passes [seq] to `move`, so a move that fails because
+ * the game changed since that view gets "Too late" plus the current view, and not the game's own error. A view resent
+ * only for the turn clock (a pause, a resume) has a new [seq] but is not a game change, so it does not make a move late.
  */
 public data class SeqView<V>(val seq: Int, val view: V)
 

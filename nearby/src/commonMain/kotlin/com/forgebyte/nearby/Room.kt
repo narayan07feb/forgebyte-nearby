@@ -549,19 +549,22 @@ public class Room<S, M, V>(
         if (phase != Phase.PLAYING) return
         val clockDue = turnDeadline?.takeIf { now >= it }
         val botDue = botAt?.takeIf { now >= it }
+        val byClock = clockDue != null && (botDue == null || clockDue <= botDue)
         val (seat, move) = when {
-            clockDue != null && (botDue == null || clockDue <= botDue) -> turnSeat?.let { it to game.botMove(s, it) }
+            byClock -> turnSeat?.let { it to game.botMove(s, it) }
             botDue != null -> plan?.let { it.seat to it.move }
             else -> null
         } ?: return
         val next = move?.let { game.apply(s, seat, it).getOrNull() }
-        if (next == null) { // the game offered nothing playable: stop rather than spin on it
-            trace("room: due move for seat $seat was not playable; stopping the clock")
-            plan = null
-            botAt = null
-            val clockShown = turnDeadline != null
-            turnDeadline = null
-            if (clockShown) resendViews() // every screen drops the countdown that will not run out
+        if (next == null) { // the game offered nothing playable: stop that one rather than spin on it; the other stays
+            trace("room: due move for seat $seat was not playable; stopping ${if (byClock) "the turn clock" else "the bot plan"}")
+            if (byClock) {
+                turnDeadline = null
+                resendViews() // every screen drops the countdown that will not run out
+            } else {
+                plan = null
+                botAt = null
+            }
             return
         }
         state = next

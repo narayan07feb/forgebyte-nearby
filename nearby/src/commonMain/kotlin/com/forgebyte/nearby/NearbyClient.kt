@@ -131,6 +131,7 @@ public class NearbyClient<M, V>(
     /** The seat this client saved or resumed (token and room key); only that seat may this client change in the store. */
     @Volatile private var mine: Pair<String, String?>? = null
     @Volatile private var lastSeq = 0
+    @Volatile private var freshLink = false // after a Welcome: the host's first view may repeat lastSeq and still counts
 
     /** This connection has its Welcome. The host takes any later message as proof of that, so none goes out before. */
     @Volatile private var welcomed = false
@@ -150,8 +151,8 @@ public class NearbyClient<M, V>(
 
     private val _turnTimer = MutableStateFlow<TurnTimer?>(null)
     /**
-     * The running turn clock (whose turn, time left) for a countdown; null while bots play, while the host is paused
-     * (hosts from v0.4.4; an older host leaves the last clock running), or with no timer.
+     * The running turn clock (whose turn, time left) for a countdown; null while bots play, while the link is down,
+     * while the host is paused (hosts from v0.4.4; an older host leaves the last clock running), or with no timer.
      */
     public val turnTimer: StateFlow<TurnTimer?> = _turnTimer.asStateFlow()
 
@@ -346,6 +347,7 @@ public class NearbyClient<M, V>(
             } finally {
                 link = null
                 welcomed = false
+                _turnTimer.value = null // the host may pause or move on while the link is down: no countdown we cannot trust
             }
             if (leaving) end = EndReason.Left
             if (end == null) {
@@ -500,12 +502,14 @@ public class NearbyClient<M, V>(
     private fun handle(msg: HostMsg): EndReason? {
         when (msg) {
             is HostMsg.Welcome -> {
+                freshLink = true
                 _lobby.value = msg.lobby
                 _status.value = ClientStatus.Connected
             }
             HostMsg.Waiting -> _status.value = ClientStatus.WaitingForHost
             is HostMsg.LobbyUpdate -> _lobby.value = msg.lobby
-            is HostMsg.View -> if (msg.seq > lastSeq) {
+            is HostMsg.View -> if (msg.seq > lastSeq || (freshLink && msg.seq == lastSeq)) {
+                freshLink = false
                 lastSeq = msg.seq
                 val v = NearbyProtocol.json.decodeFromJsonElement(viewSerializer, msg.view)
                 _seqView.value = SeqView(msg.seq, v)
