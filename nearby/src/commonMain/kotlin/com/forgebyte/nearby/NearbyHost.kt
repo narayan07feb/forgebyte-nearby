@@ -19,7 +19,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -158,12 +157,8 @@ public class NearbyHost<S, M, V>(
                 }
                 beforeTimerSleep(wait)
                 val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
-                try {
-                    act { if (rest.hasNotPassedNow()) emptyList() else playDueWork() } // a pause or resume that waits goes first
-                } catch (e: Throwable) { // the work is done, but the host's screen could not read its view
-                    if (e is CancellationException) ensureActive() // a cancelled timer ends
-                    withContext(NonCancellable) { lock.withLock { report(e) } } // also when the host leaves at this moment
-                }
+                // A pause or resume that waits goes first. An error here: the host's screen could not read its view.
+                act(onError = ::report) { if (rest.hasNotPassedNow()) emptyList() else playDueWork() }
                 afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
             }
@@ -377,18 +372,23 @@ public class NearbyHost<S, M, V>(
      * Runs [call] under the room lock, after every pause and resume recorded before its time: those go first, in order,
      * each at its own time, each step's messages sent before the next. One hold of the lock applies a bounded number of
      * them; with more, this lets go of the lock and comes again, and [call] runs only in a hold where none waits. With
-     * [follow] false (leaving) [call] runs at once.
+     * [follow] false (leaving) [call] runs at once. [onError] gets what a room call throws, still under the lock.
      */
-    private suspend fun act(follow: Boolean = true, call: Room<S, M, V>.() -> List<RoomOutput>) {
-        while (!lock.withLock { hold(follow, call) }) yield()
+    private suspend fun act(follow: Boolean = true, onError: (Throwable) -> Unit = { throw it }, call: Room<S, M, V>.() -> List<RoomOutput>) {
+        while (!lock.withLock { hold(follow, onError, call) }) yield()
     }
 
     /** One hold of the room lock for [act]; false when [call] did not run yet. */
-    private fun hold(follow: Boolean, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
-        val ran = if (follow) {
-            away.follow({ gone -> send(if (gone) room.pause() else room.resume()) }) { send(room.call()) }
-        } else {
-            send(room.call())
+    private fun hold(follow: Boolean, onError: (Throwable) -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
+        val ran = try {
+            if (follow) {
+                away.follow({ gone -> send(if (gone) room.pause() else room.resume()) }) { send(room.call()) }
+            } else {
+                send(room.call())
+                true
+            }
+        } catch (e: Throwable) {
+            onError(e)
             true
         }
         _canStart.value = room.canStart
