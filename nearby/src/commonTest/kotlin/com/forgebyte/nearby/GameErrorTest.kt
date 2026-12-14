@@ -128,8 +128,9 @@ class GameErrorTest {
         val game = Fragile().apply { keepsTurn = true }
         val h = two(game)
         h.now = 10_000
-        game.arm(1)
+        game.arm(2) // the first call is botMove's own isOver, before the move
         assertFailsWith<IllegalStateException> { h.room.tick() }
+        assertEquals(1, h.room.state!!.pile.size, "the move was made before the throw")
         h.now = 11_000
         h.room.tick()
         assertEquals(1, h.room.state!!.pile.size)
