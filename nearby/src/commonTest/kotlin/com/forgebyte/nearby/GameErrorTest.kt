@@ -3,150 +3,187 @@ package com.forgebyte.nearby
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * The game throws after a move is already applied, in any of the calls that follow it. The next tick finishes that move's
- * update: the next bot is planned, every player sees the move, and it is not played twice.
+ * A room call is all or nothing when the game throws in it. Each sweep makes the game throw in its first call, then in
+ * its second, and so on, tries the room call again, and compares the room with a twin whose game never threw.
  */
 class GameErrorTest {
-    /** Throws once in the [throwAt]-th call counted from [arm]. */
-    private class Fragile : FakeGame(cardsEach = 4) {
+    /** Throws once, in the [arm]-th call to the game from now. */
+    private class Fragile(cards: Int = 4, private val keepsTurn: Boolean = false) : FakeGame(cards) {
         private var left = 0
-        var thrown = 0
-        var keepsTurn = false // a move leaves the turn where it is, as a draw does in many games
+        var thrown = false
 
-        fun arm(throwAt: Int) { left = throwAt }
+        fun arm(call: Int) { left = call }
 
-        private fun call(name: String) {
-            if (left > 0 && --left == 0) { thrown++; error(name) }
+        private fun call() {
+            if (left > 0 && --left == 0) { thrown = true; error("game bug") }
         }
 
+        override fun newGame(seats: Int, seed: Long) = super.newGame(seats, seed).also { call() }
         override fun apply(state: FakeState, seat: Int, move: FakeMove) =
-            super.apply(state, seat, move).map { if (keepsTurn) it.copy(turn = state.turn) else it }
+            super.apply(state, seat, move).map { if (keepsTurn) it.copy(turn = state.turn) else it }.also { call() }
 
-        override fun viewFor(state: FakeState, seat: Int) = super.viewFor(state, seat).also { call("viewFor") }
-        override fun isOver(state: FakeState) = super.isOver(state).also { call("isOver") }
-        override fun currentSeat(state: FakeState, seatCount: Int) = state.turn.also { call("currentSeat") }
+        override fun viewFor(state: FakeState, seat: Int) = super.viewFor(state, seat).also { call() }
+        override fun isOver(state: FakeState) = super.isOver(state).also { call() }
+        override fun currentSeat(state: FakeState, seatCount: Int) = state.turn.also { call() }
         override fun nextBotMove(state: FakeState, botSeats: Set<Int>, seatCount: Int) =
             (if (state.turn in botSeats && !super.isOver(state)) BotMove(state.turn, FakeMove(state.hands[state.turn].first())) else null)
-                .also { call("nextBotMove") }
+                .also { call() }
     }
 
-    private fun List<RoomOutput>.pile(conn: String) = to(conn).filterIsInstance<HostMsg.View>().last().view.let {
-        NearbyProtocol.json.decodeFromJsonElement(FakeView.serializer(), it).pile
-    }
-
-    /** Host, joiner "a" and two bots; the host, then "a" have played, so bot 2's move is next. Returns its table. */
-    private fun table(game: Fragile, botDelayMs: Long, turnTimeoutMs: Long): Harness<FakeState, FakeMove, FakeView> {
+    private class Table(val game: Fragile, botDelayMs: Long, turnTimeoutMs: Long) {
         val h = Harness(game, Harness.config(botDelayMs = botDelayMs, turnTimeoutMs = turnTimeoutMs))
-        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot(); h.room.addBot()
-        h.room.start(seed = 3)
-        h.room.hostMove(FakeMove(h.room.state!!.hands[0].first()))
-        return h
-    }
+        var token = ""
 
-    private fun Harness<FakeState, FakeMove, FakeView>.aPlays() = room.onMessage(
-        "a", ClientMsg.Move(NearbyProtocol.json.encodeToJsonElement(FakeMove.serializer(), FakeMove(room.state!!.hands[1].first())), null),
-    )
-
-    @Test
-    fun givenPacedBots_whenAnyGameCallAfterABotsMoveThrows_thenTheNextTickShowsItOnceAndTheNextBotPlays() {
-        for (timeout in listOf(0L, 10_000L)) {
-            var at = 1
-            while (true) {
-                val game = Fragile()
-                val h = table(game, botDelayMs = 1_000, turnTimeoutMs = timeout)
-                h.aPlays()
-                val before = h.room.state!!.pile
-                h.now = 1_000
-                game.arm(at)
-                val failed = runCatching { h.room.tick() }.isFailure
-                if (game.thrown == 0) break // past the last call of this step
-                assertTrue(failed)
-                assertEquals(0L, h.room.nextWakeAt, "call $at: the rest of the step is due now")
-                val shown = h.room.tick()
-                assertEquals(3, h.room.state!!.pile.size, "call $at: bot 2's move is applied once")
-                assertEquals(before, h.room.state!!.pile.take(2))
-                assertEquals(h.room.state!!.pile, shown.pile("a"), "call $at")
-                h.now = 2_000
-                h.room.tick()
-                assertEquals(4, h.room.state!!.pile.size, "call $at: bot 3 plays its turn")
-                assertEquals(0, h.room.state!!.turn)
-                at++
-            }
-            assertTrue(at > 6, "the sweep covered the calls after a move (stopped at $at)")
+        /** Welcomes carry a fresh token each time, also one that was undone: only that differs between the twins. */
+        fun List<RoomOutput>.noTokens() = map { o ->
+            ((o as? RoomOutput.Send)?.msg as? HostMsg.Welcome)?.let { token = it.reconnectToken; o.copy(msg = it.copy(reconnectToken = "")) } ?: o
         }
+
+        fun tick() = h.room.tick().noTokens()
+        fun hostPlays() = h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())).noTokens()
+        fun aPlays() = h.room.onMessage(
+            "a", ClientMsg.Move(NearbyProtocol.json.encodeToJsonElement(FakeMove.serializer(), FakeMove(h.room.state!!.hands[1].first())), null),
+        ).noTokens()
+
+        /** All that a screen or the timer can see of the room now. */
+        fun seen() = listOf(h.room.phase, h.room.state, h.room.nextWakeAt, h.room.hostLobby, h.room.canStart, h.room.joinRequests)
     }
 
-    @Test
-    fun givenBotsWithNoDelay_whenAnyGameCallAfterAPlayersMoveThrows_thenTheNextTickPlaysTheBotsAndShowsTheTable() {
-        var at = 1
+    /** Host and joiner "a", with [bots] bots behind them, not started. */
+    private fun lobby(bots: Int, botDelayMs: Long, turnTimeoutMs: Long, game: Fragile) = Table(game, botDelayMs, turnTimeoutMs).apply {
+        h.hello("a").noTokens()
+        h.room.onMessage("a", ClientMsg.Ready(true))
+        repeat(bots) { h.room.addBot() }
+        h.request("late") // refused by the start: an undone start must keep it
+    }
+
+    /**
+     * Runs [before] and then [call] on two rooms, one of which throws in its n-th game call from then on, for every n.
+     * That room must look untouched; after a pause and resume of both, [call] again must do all that the twin's did.
+     */
+    private fun sweep(name: String, atLeast: Int, table: () -> Table, before: Table.() -> Unit = {}, pause: Boolean = true, call: Table.() -> List<RoomOutput>) {
+        var n = 1
         while (true) {
-            val game = Fragile()
-            val h = table(game, botDelayMs = 0, turnTimeoutMs = 10_000)
-            game.arm(at)
-            val failed = runCatching { h.aPlays() }.isFailure
-            if (game.thrown == 0) break
-            assertTrue(failed)
-            val shown = h.room.tick()
-            assertEquals(4, h.room.state!!.pile.size, "call $at: each bot played once")
-            assertEquals(h.room.state!!.pile, shown.pile("a"))
-            assertEquals(h.room.state!!.pile, shown.pile(HOST_CONN))
-            assertEquals(10_000L, h.room.nextWakeAt, "call $at: the host's clock runs")
-            at++
+            val twin = table().apply(before)
+            val room = table().apply(before)
+            val was = room.seen()
+            room.game.arm(n)
+            val error = runCatching { room.call() }.exceptionOrNull()
+            if (!room.game.thrown) break // past the last game call
+            val at = "$name, game call $n"
+            assertEquals("game bug", assertNotNull(error, at).message, at)
+            assertEquals(was, room.seen(), at)
+            if (pause) for (t in listOf(twin, room)) t.apply {
+                h.room.pause(); h.now += 60_000
+                val paused = h.room.state
+                h.room.tick() // nothing is played while the host is away
+                assertEquals(paused, h.room.state, at)
+                h.room.resume()
+            }
+            assertEquals(twin.run { call() }, room.run { call() }, at)
+            repeat(6) {
+                assertEquals(twin.seen(), room.seen(), at)
+                for (t in listOf(twin, room)) t.h.now += 1_000
+                assertEquals(twin.tick(), room.tick(), at)
+            }
+            n++
         }
-        assertTrue(at > 8, "the sweep covered the calls after a move (stopped at $at)")
+        assertTrue(n > atLeast, "$name: the sweep stopped at game call $n")
     }
 
     @Test
-    fun givenAnUnfinishedMove_whenTheHostPausesAndResumes_thenTheTickFinishesItAndNothingIsPlayedMeanwhile() {
-        val game = Fragile()
-        val h = table(game, botDelayMs = 1_000, turnTimeoutMs = 0)
-        game.arm(1)
-        assertFailsWith<IllegalStateException> { h.aPlays() }
-        h.room.pause()
-        assertNull(h.room.nextWakeAt)
-        h.now = 60_000
-        h.room.resume()
-        h.room.tick()
-        assertEquals(2, h.room.state!!.pile.size)
-        assertEquals(61_000L, h.room.nextWakeAt, "bot 2 gets its full delay")
+    fun givenAGameThatThrowsInAnyCall_whenTheHostStarts_thenTheLobbyIsUntouchedAndTheNextStartDeals() {
+        for (delay in listOf(0L, 1_000L)) sweep("start", 5, { lobby(2, delay, 10_000, Fragile()) }) { h.room.start(seed = 3).noTokens() }
     }
 
-    /** Host and joiner "a" only, with a 10 s turn clock; the host is next. */
-    private fun two(game: Fragile): Harness<FakeState, FakeMove, FakeView> {
+    @Test
+    fun givenAGameThatThrowsInAnyCall_whenAPlayerMoves_thenTheMoveIsUndoneAndCanBePlayedAgain() {
+        for (delay in listOf(0L, 1_000L)) for (timeout in listOf(0L, 10_000L)) for (keeps in listOf(false, true)) {
+            sweep("move", 4, { lobby(2, delay, timeout, Fragile(keepsTurn = keeps)) }, { h.room.start(seed = 3); h.now = 4_000 }) { hostPlays() }
+        }
+        sweep("last move", 3, { lobby(0, 0, 10_000, Fragile(cards = 1)) }, { h.room.start(seed = 3) }) { hostPlays() }
+    }
+
+    @Test
+    fun givenAGameThatThrowsInAnyCall_whenABotsMoveOrATurnIsDue_thenTheNextTickPlaysItOnce() {
+        sweep("bot", 6, { lobby(2, 1_000, 10_000, Fragile()) }, { h.room.start(seed = 3); hostPlays(); aPlays(); h.now = 1_000 }) { tick() }
+        for (delay in listOf(0L, 1_000L)) for (keeps in listOf(false, true)) {
+            sweep("turn", 6, { lobby(2, delay, 10_000, Fragile(keepsTurn = keeps)) }, { h.room.start(seed = 3); h.now = 10_000 }) { tick() }
+        }
+    }
+
+    @Test
+    fun givenAGameThatThrowsInAnyCall_whenAPlayerIsReplacedLeavesOrComesBack_thenTheSeatChangesWholeOrNotAtAll() {
+        for (delay in listOf(0L, 1_000L)) {
+            val table = { lobby(2, delay, 100_000, Fragile()) }
+            // No pause here: it gives an away seat a fresh window.
+            sweep("window", 3, table, { h.room.start(seed = 3); h.room.onDisconnect("a"); h.now = Harness.WINDOW }, pause = false) { tick() }
+            sweep("leave", 3, table, { h.room.start(seed = 3) }) { h.room.onMessage("a", ClientMsg.Leave).noTokens() }
+            sweep("kick", 3, table, { h.room.start(seed = 3) }) { h.room.kick(1).noTokens() }
+            sweep("back", 3, table, { h.room.start(seed = 3); h.room.onDisconnect("a"); h.now = Harness.WINDOW; tick() }) {
+                h.hello("a2", token = token).noTokens()
+            }
+        }
+    }
+
+    /** Host and "a", with the host's turn run out and a game that throws on it until [fixed] is called. */
+    private class Stuck {
+        var bug = true
+        private val game = object : FakeGame() {
+            override fun botMove(state: FakeState, seat: Int) = if (bug) error("game bug") else super.botMove(state, seat)
+            override fun currentSeat(state: FakeState, seatCount: Int) = state.turn // the default asks botMove
+        }
         val h = Harness(game, Harness.config(turnTimeoutMs = 10_000))
-        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true))
-        h.room.start(seed = 3)
-        return h
+
+        init {
+            h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.start(seed = 3)
+            h.now = 10_000
+        }
+    }
+
+    @Test // before: the error came out of whichever call came next, and that call was lost (a dropped seat stayed "connected")
+    fun givenDueWorkThatThrows_whenOtherRoomCallsCome_thenTheyStillRunAndOnlyTheTickThrows() {
+        with(Stuck()) {
+            assertFailsWith<IllegalStateException> { h.room.tick() }
+            h.room.onDisconnect("a")
+            assertFalse(h.room.hostLobby.seats[1].connected)
+            assertTrue(h.room.nextWakeAt!! <= h.now, "the turn is still due")
+            h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) // the player can still play the stuck turn
+            assertEquals(1, h.room.state!!.pile.size)
+        }
+        with(Stuck()) {
+            h.room.pause()
+            assertTrue(h.room.isPaused)
+            assertNull(h.room.nextWakeAt)
+            h.now = 70_000
+            h.room.resume()
+            bug = false
+            h.room.tick()
+            assertEquals(1, h.room.state!!.pile.size)
+        }
     }
 
     @Test
-    fun givenATurnThatRanOutAndKeepsTheTurn_whenTheUpdateThrows_thenTheNextTickDoesNotPlayThatSeatAgain() {
-        val game = Fragile().apply { keepsTurn = true }
-        val h = two(game)
-        h.now = 10_000
-        game.arm(2) // the first call is botMove's own isOver, before the move
-        assertFailsWith<IllegalStateException> { h.room.tick() }
-        assertEquals(1, h.room.state!!.pile.size, "the move was made before the throw")
-        h.now = 11_000
-        h.room.tick()
-        assertEquals(1, h.room.state!!.pile.size)
-        assertEquals(21_000L, h.room.nextWakeAt, "the host's next move gets its full time")
-    }
-
-    @Test
-    fun givenAMoveWhoseUpdateThrew_whenTheNextPlayerMovesBeforeTheTick_thenTheFirstPlayerGetsAFullNewTurn() {
-        val game = Fragile()
-        val h = two(game)
-        h.now = 4_000
-        game.arm(1)
-        assertFailsWith<IllegalStateException> { h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) }
-        h.now = 5_000
-        h.aPlays()
-        assertEquals(0, h.room.state!!.turn)
-        assertEquals(15_000L, h.room.nextWakeAt)
+    fun givenAGameThatCannotMakeViews_whenTheHostPausesAndResumes_thenBothStandAndTheTurnKeepsItsTime() {
+        for (throwAt in 1..2) {
+            val game = Fragile()
+            val t = lobby(0, 0, 10_000, game).apply { h.room.start(seed = 3) }
+            t.h.now = 4_000
+            game.arm(throwAt)
+            val away = t.h.room.pause()
+            assertTrue(game.thrown && t.h.room.isPaused)
+            assertFalse(away.to("a").filterIsInstance<HostMsg.LobbyUpdate>().last().lobby.seats[0].connected)
+            t.h.now = 60_000
+            game.arm(throwAt)
+            t.h.room.resume()
+            assertFalse(t.h.room.isPaused)
+            assertEquals(66_000L, t.h.room.nextWakeAt)
+        }
     }
 }

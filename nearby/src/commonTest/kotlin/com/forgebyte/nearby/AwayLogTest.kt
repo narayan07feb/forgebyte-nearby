@@ -28,7 +28,7 @@ class AwayLogTest {
 
     /** One hold of the room lock, as NearbyHost.hold: false when the call did not run yet. */
     private fun <S, M, V> Harness<S, M, V>.hold(log: AwayLog, out: MutableList<RoomOutput>, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean =
-        log.follow({ away -> onChange(away); out += if (away) room.pauseKept() else room.resume() }) { out += room.call() }
+        log.follow({ away -> onChange(away); out += if (away) room.pause() else room.resume() }) { out += room.call() }
 
     private fun <S, M, V> Harness<S, M, V>.act(log: AwayLog = this@AwayLogTest.log, call: Room<S, M, V>.() -> List<RoomOutput>): List<RoomOutput> {
         val out = mutableListOf<RoomOutput>()
@@ -240,7 +240,7 @@ class AwayLogTest {
         bug = true
         t = 11_000; log.publish(away = true) // the turn ran out at 10 000: the pause plays it first, and the game throws
         t = 50_000
-        assertTrue(runCatching { h.act { tick() } }.isFailure)
+        h.act { tick() }
         assertTrue(h.room.isPaused, "the pause was lost with the error")
         assertEquals(0, log.waiting)
         t = 55_000
@@ -429,7 +429,7 @@ class AwayLogTest {
     fun givenRoomClosed_whenTheHostsPauseReachesIt_thenItIsNotPaused() {
         val h = harness().withA()
         h.room.hostLeave()
-        h.room.pauseKept()
+        h.room.pause()
         assertFalse(h.room.isPaused)
     }
 }

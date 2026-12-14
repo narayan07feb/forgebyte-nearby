@@ -68,6 +68,7 @@ public class NearbyHost<S, M, V>(
     private var nextConn = 0
     private val jobs = mutableListOf<Job>()
     private var stopServer: (suspend () -> Unit)? = null
+    private var openPort: Int? = null // set once the room is open
     /** open() runs whole under this lock and leave() marks the room left under it: a leave waits for an open. */
     private val lifeLock = Mutex()
     private var left = false
@@ -75,6 +76,7 @@ public class NearbyHost<S, M, V>(
     internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
     internal var beforeTimerSleep: suspend (waitMs: Long) -> Unit = {} // tests read the timer's next wait, or record a pause after it was chosen
     internal var afterTimerTick: suspend (woken: Boolean) -> Unit = {} // tests record a pause here, where its wake signal is taken next
+    internal var afterGameError = 1.seconds // tests make it long, to see what ends the wait
     private val reported = mutableSetOf<KClass<*>>() // only the timer uses it
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
@@ -115,7 +117,7 @@ public class NearbyHost<S, M, V>(
      *
      * Do not cancel open(): a cancel while the server starts can leave it listening where [leave] cannot stop it.
      * Let open() return, then call [leave]. A [leave] during open() waits for it and then closes the room; after
-     * [leave], open() binds nothing and throws [CancellationException].
+     * [leave], open() binds nothing and throws [CancellationException]. An open room returns its port again.
      */
     public suspend fun open(port: Int = 0, bindHost: String = "0.0.0.0"): Int {
         return lifeLock.withLock { openLocked(port, bindHost) }
@@ -123,6 +125,7 @@ public class NearbyHost<S, M, V>(
 
     private suspend fun openLocked(port: Int, bindHost: String): Int {
         if (left) throw CancellationException("the room was left before it opened")
+        openPort?.let { return it }
         hostKey = HostKey.create() // new for this room, kept only in memory
         val server = embeddedServer(CIO, port = port, host = bindHost) {
             install(WebSockets) {
@@ -135,9 +138,10 @@ public class NearbyHost<S, M, V>(
         server.startSuspend(wait = false)
         afterServerStart()
         stopServer = { server.stopSuspend(500, 1_000) }
+        val bound = server.engine.resolvedConnectors().first().port
         // Wake exactly when the room next has something due (a paced bot move, a turn deadline), at least every second,
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
-        if (jobs.isEmpty()) jobs += scope.launch { // one timer per host, also when open() is called again
+        jobs += scope.launch {
             var rest = TimeSource.Monotonic.markNow() // after a game error: no tick before this, unless a pause or resume waits
             while (isActive) {
                 // Only how long to sleep: the tick itself takes its time in act(), after any pause or resume that waits.
@@ -152,25 +156,25 @@ public class NearbyHost<S, M, V>(
                     act { tick() }
                 } catch (e: Throwable) {
                     ensureActive() // a cancelled timer ends; a cancellation the game threw itself is an error like any other
+                    rest = TimeSource.Monotonic.markNow() + afterGameError // the same work is still due: do not spin on it
                     report(e)
-                    rest = TimeSource.Monotonic.markNow() + AFTER_GAME_ERROR // the same work is still due: do not spin on it
                     continue
                 }
                 afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
             }
         }
-        return server.engine.resolvedConnectors().first().port
+        openPort = bound
+        return bound
     }
 
     /**
      * The game threw in the timer: the app's handler gets the error, once per kind in this room, as a bug that repeats
-     * every second would fill the app's crash reports. The trace has no message: it may hold a card or a name. A sink or
-     * a handler that throws does not stop the other one or the timer.
+     * every second would fill the app's crash reports. A handler that throws does not stop the timer.
      */
     private fun report(e: Throwable) {
         if (!reported.add(e::class)) return
-        runCatching { trace("host: game error in the timer: ${e::class.simpleName}") }
+        trace("host: game error in the timer: ${errorName(e)}")
         runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
     }
 
@@ -370,7 +374,7 @@ public class NearbyHost<S, M, V>(
     /** One hold of the room lock for [act]; false when [call] did not run yet. */
     private fun hold(follow: Boolean, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
         val ran = if (follow) {
-            away.follow({ gone -> send(if (gone) room.pauseKept() else room.resume()) }) { send(room.call()) }
+            away.follow({ gone -> send(if (gone) room.pause() else room.resume()) }) { send(room.call()) }
         } else {
             send(room.call())
             true
@@ -382,23 +386,26 @@ public class NearbyHost<S, M, V>(
     }
 
     private fun send(outs: List<RoomOutput>) {
+        var error: Throwable? = null
         for (out in outs) when (out) {
             is RoomOutput.Send -> if (out.conn == HOST_CONN) {
-                showOnHost(out.msg)
+                // A view the game cannot read back: the host's screen waits for the next one, the joiners still get theirs.
+                try { showOnHost(out.msg) } catch (e: Throwable) { error = e }
             } else {
                 // A joiner that cannot keep up is dropped; it comes back through the reconnect window.
                 outboxes[out.conn]?.let { if (it.trySend(NearbyProtocol.encode(out.msg)).isFailure) it.close() }
             }
             is RoomOutput.Close -> outboxes.remove(out.conn)?.close()
         }
+        error?.let { throw it }
     }
 
     private fun showOnHost(msg: HostMsg) {
         when (msg) {
             is HostMsg.LobbyUpdate -> _lobby.value = msg.lobby
             is HostMsg.View -> {
-                hostSeq = msg.seq
                 val v = NearbyProtocol.json.decodeFromJsonElement(game.viewSerializer, msg.view)
+                hostSeq = msg.seq
                 _seqView.value = SeqView(msg.seq, v)
                 _view.value = v
                 _turnTimer.value = TurnTimer.from(msg.turn)
@@ -412,7 +419,6 @@ public class NearbyHost<S, M, V>(
         val PING = 5.seconds
         val HELLO_TIMEOUT = 10.seconds
         val FLUSH = 1.seconds
-        val AFTER_GAME_ERROR = 1.seconds
         const val MAX_FRAME = 64L * 1024
         const val OUTBOX = 64
     }

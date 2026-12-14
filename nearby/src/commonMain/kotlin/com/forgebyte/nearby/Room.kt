@@ -83,17 +83,20 @@ public class Room<S, M, V>(
     /** The check code of a connection's encrypted channel, shown with its join request. */
     private val checkCodeOf: (conn: String) -> String = { "" },
 ) {
-    private class Seat(var name: String, var kind: SeatKind, var conn: String?) {
-        var token: String? = null
-        var ready = kind != SeatKind.PLAYER
-        var droppedAt: Long? = null
+    private data class Seat(
+        var name: String,
+        var kind: SeatKind,
+        var conn: String?,
+        var token: String? = null,
+        var ready: Boolean = kind != SeatKind.PLAYER,
+        var droppedAt: Long? = null,
         /** A bot plays this seat for a player who dropped past the reconnect window; the token still brings them back. */
-        var takenOver = false
+        var takenOver: Boolean = false,
         /** The joiner's join id, so a retry that never got its Welcome finds this seat again. */
-        var joinId: String? = null
+        var joinId: String? = null,
         /** The token the joiner came back with. Its Welcome can be lost, so this stays good until the joiner speaks. */
-        var heldToken: String? = null
-    }
+        var heldToken: String? = null,
+    )
 
     private class Pending(val id: Int, var conn: String, val name: String, var at: Long, var checkCode: String, val joinId: String?) {
         /** Every code this request has shown; a retry must not show one again under the same id. */
@@ -114,9 +117,6 @@ public class Room<S, M, V>(
     private var turnSeat: Int? = null
     private var turnDeadline: Long? = null
 
-    /** What [update] still has to do: the game changed, but a game call threw before the plans and views followed. */
-    private var unfinished: (() -> Unit)? = null
-
     public var phase: Phase = Phase.LOBBY
         private set
 
@@ -133,7 +133,7 @@ public class Room<S, M, V>(
      * out. Null when nothing is waiting. The transport sleeps until then.
      */
     public val nextWakeAt: Long?
-        get() = if (isPaused) null else if (unfinished != null) 0 else (listOfNotNull(botAt, turnDeadline) +
+        get() = if (isPaused) null else (listOfNotNull(botAt, turnDeadline) +
             seats.mapNotNull { s -> s.droppedAt?.let { it + config.reconnectWindowMs } } +
             pending.map { it.at + config.requestTimeoutMs }).minOrNull()
 
@@ -174,8 +174,15 @@ public class Room<S, M, V>(
         broadcastLobby()
     }
 
-    /** Call about once a second so dropped seats past the reconnect window are freed or taken over by a bot. */
-    public fun tick(): List<RoomOutput> = step { unfinished?.let(::update) }
+    /**
+     * Call about once a second so dropped seats past the reconnect window are freed or taken over by a bot. When a game
+     * call in the due work throws, the room stays as it was, the work stays due and the error comes out here.
+     */
+    public fun tick(): List<RoomOutput> {
+        out = mutableListOf()
+        if (phase != Phase.CLOSED) undoOnError(::playDue)?.let { throw it }
+        return out
+    }
 
     /** True between [pause] and [resume]. */
     public val isPaused: Boolean get() = pausedAt != null
@@ -195,9 +202,12 @@ public class Room<S, M, V>(
      */
     private fun roomNow() = liveClock?.invoke() ?: pausedAt ?: clock()
 
-    /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
+    /**
+     * Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. A
+     * game that cannot make the views does not undo the pause or resume: the countdown follows with the next view.
+     */
     private fun resendTurnClock() {
-        if (turnDeadline != null) resendViews()
+        if (turnDeadline != null) undoOnError(::resendViews)?.let { trace("room: no views after a pause or resume: ${errorName(it)}") }
     }
 
     private fun resendViews() {
@@ -217,18 +227,6 @@ public class Room<S, M, V>(
         pausedAt = clock()
         resendTurnClock()
         broadcastLobby()
-    }
-
-    /**
-     * [pause] as the host applies it: the room is paused even when the work due before the pause throws (a game bug),
-     * so later calls do not play deadlines while the app is away. The error goes to the room call that applied the
-     * pause, which may be another caller's; that step's messages are lost, so screens show the pause with the room's next
-     * message.
-     */
-    internal fun pauseKept(): List<RoomOutput> = try {
-        pause()
-    } finally {
-        if (!isPaused && phase != Phase.CLOSED) pausedAt = clock()
     }
 
     /**
@@ -338,14 +336,58 @@ public class Room<S, M, V>(
         pending.clear()
     }
 
+    /**
+     * One room call: the work already due, then [block]. All or nothing: when a game call in [block] throws, the room is
+     * as it was before the call and the error goes to the caller. An error in the due work is not this caller's: that
+     * work is undone and stays due, so the next [tick] tries it again and throws it there.
+     */
     private inline fun step(block: () -> Unit): List<RoomOutput> {
         out = mutableListOf()
         if (phase != Phase.CLOSED) {
-            expireDropped()
-            fireDue()
-            block()
+            undoOnError {
+                undoOnError(::playDue)
+                block()
+            }?.let { throw it }
         }
         return out
+    }
+
+    private fun playDue() {
+        expireDropped()
+        fireDue()
+    }
+
+    /** Runs [work]. When it throws, puts back the room as it was before and returns the error; null when all went well. */
+    private inline fun undoOnError(work: () -> Unit): Throwable? {
+        val undo = undo()
+        return try {
+            work()
+            null
+        } catch (e: Throwable) {
+            undo()
+            e
+        }
+    }
+
+    /**
+     * Puts back everything that a game call can leave half done. Not [pausedAt]: no game call follows it unguarded. A
+     * [Pending] is kept as it is: no game call follows a change inside one.
+     */
+    private fun undo(): () -> Unit {
+        val seats0 = seats.map { it.copy() }
+        val pending0 = pending.toList()
+        val out0 = out.size
+        val (phase0, state0, plan0) = Triple(phase, state, plan)
+        val (botAt0, turnSeat0, turnDeadline0) = Triple(botAt, turnSeat, turnDeadline)
+        val (seq0, gameSeq0) = seq to gameSeq
+        return {
+            seats.clear(); seats += seats0
+            pending.clear(); pending += pending0
+            out.subList(out0, out.size).clear()
+            phase = phase0; state = state0; plan = plan0
+            botAt = botAt0; turnSeat = turnSeat0; turnDeadline = turnDeadline0
+            seq = seq0; gameSeq = gameSeq0
+        }
     }
 
     private fun hello(conn: String, h: ClientMsg.Hello) {
@@ -416,7 +458,8 @@ public class Room<S, M, V>(
         if (returning) seats[seat].apply { kind = SeatKind.PLAYER; takenOver = false }
         welcome(seat)
         if (returning) {
-            if (unfinished != null) advance() else update { schedule(); changed() }
+            schedule()
+            changed()
         } else if (phase != Phase.LOBBY) {
             sendView(seat)
         }
@@ -525,24 +568,10 @@ public class Room<S, M, V>(
      */
     private fun advance(mover: Int? = null) {
         // The turn may leave the clock's seat and come back within these moves: that is a new turn, with a new clock.
-        var turnLeft = unfinished != null // moves whose update a game error stopped may have taken the turn away too
-        update {
-            if (!turnLeft) turnLeft = turnAway()
-            if (config.botDelayMs == 0L) runBots { if (!turnLeft) turnLeft = turnAway() }
-            schedule(restartClockFor = mover, turnMoved = turnLeft)
-            changed()
-        }
-    }
-
-    /**
-     * Runs [steps], which bring the plans and views up to a changed game. When a game call in them throws, the change is
-     * already made, so they stay [unfinished] and the next [tick] runs them again: else nothing would be due any more and
-     * no player would see the move.
-     */
-    private fun update(steps: () -> Unit) {
-        unfinished = steps
-        steps()
-        unfinished = null
+        var turnLeft = turnAway()
+        if (config.botDelayMs == 0L) runBots { if (!turnLeft) turnLeft = turnAway() }
+        schedule(restartClockFor = mover, turnMoved = turnLeft)
+        changed()
     }
 
     /** Only with a clock to keep, and never asks a finished game whose turn it is. */
@@ -590,7 +619,6 @@ public class Room<S, M, V>(
      */
     private fun fireDue() {
         if (isPaused) return // no turn runs out and no bot moves while the host is away
-        if (unfinished != null) return // what is planned belongs to the game before its last change
         val now = clock()
         val s = state ?: return
         if (phase != Phase.PLAYING) return
