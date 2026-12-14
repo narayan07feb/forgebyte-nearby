@@ -218,14 +218,17 @@ class ReconnectDeadlineTest {
     private class Proxy {
         private val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
         private val open = Collections.synchronizedList(mutableListOf<Socket>())
+        private val held = Collections.synchronizedList(mutableListOf<Socket>())
         val port: Int = server.localPort
         /** Connections the proxy accepted, so a test can prove nothing reached the network. */
         val accepted = java.util.concurrent.atomic.AtomicInteger()
         @Volatile var target = 0
         @Volatile var silent = false
-            set(value) {
+            set(value) = synchronized(held) {
                 field = value
-                if (value) synchronized(open) { open.forEach { runCatching { it.close() } }; open.clear() }
+                // The network is back: also drop what hung meanwhile, or an attempt started just before keeps waiting on it.
+                val ended = if (value) open else held
+                synchronized(ended) { ended.forEach { runCatching { it.close() } }; ended.clear() }
             }
 
         init {
@@ -233,7 +236,8 @@ class ReconnectDeadlineTest {
                 while (!server.isClosed) {
                     val inbound = runCatching { server.accept() }.getOrNull() ?: break
                     accepted.incrementAndGet()
-                    if (silent) { held += inbound; continue } // accepted, never read or answered
+                    val hang = synchronized(held) { silent.also { if (it) held += inbound } }
+                    if (hang) continue // accepted, never read or answered
                     val outbound = runCatching { Socket(InetAddress.getLoopbackAddress(), target) }.getOrNull()
                         ?: run { inbound.close(); null } ?: continue
                     open += inbound; open += outbound
@@ -241,8 +245,6 @@ class ReconnectDeadlineTest {
                 }
             }
         }
-
-        private val held = Collections.synchronizedList(mutableListOf<Socket>())
 
         private fun pump(from: Socket, to: Socket) = thread(isDaemon = true) {
             runCatching { from.getInputStream().copyTo(to.getOutputStream()) }

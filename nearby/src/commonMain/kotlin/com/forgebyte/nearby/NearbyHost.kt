@@ -66,6 +66,8 @@ public class NearbyHost<S, M, V>(
     private var left = false
     internal var afterServerStart: suspend () -> Unit = {} // tests stop open() here, after the server started
     internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
+    internal var beforeTimerSleep: suspend (waitMs: Long) -> Unit = {} // tests read the timer's next wait, or record a pause after it was chosen
+    internal var afterTimerTick: suspend (woken: Boolean) -> Unit = {} // tests record a pause here, where its wake signal is taken next
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
     @Volatile internal var beforeAnswerLock: suspend () -> Unit = {} // tests park an answer here: the last step before the room lock
@@ -130,9 +132,12 @@ public class NearbyHost<S, M, V>(
         jobs += scope.launch {
             while (isActive) {
                 // Only how long to sleep: the tick itself takes its time in act(), after any pause or resume that waits.
-                val wait = lock.withLock { if (away.waiting > 0) 0L else room.nextWakeAt?.let(away::until) } ?: 1_000 // a change that waits goes now: its wake signal may have been taken by the last tick
-                withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() }
+                // A change that waits goes now: the last tick may have taken its wake signal.
+                val wait = lock.withLock { if (away.waiting > 0) 0L else room.nextWakeAt?.let(away::until) } ?: 1_000
+                beforeTimerSleep(wait)
+                val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
                 act { tick() }
+                afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
             }
         }

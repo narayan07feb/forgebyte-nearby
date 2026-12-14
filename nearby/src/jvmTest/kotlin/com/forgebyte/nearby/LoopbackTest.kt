@@ -1,11 +1,13 @@
 package com.forgebyte.nearby
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -14,12 +16,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -358,31 +360,74 @@ class LoopbackTest {
         }
     }
 
-    @Test // an opened host: a pause whose caller is cancelled before the room lock reaches the room at once by the timer, no other call
-    fun givenAnOpenedHost_whenAPauseCallerIsCancelledBeforeTheRoomLock_thenTheTimerAppliesThePauseAtOnce() = runBlocking<Unit> {
+    /** A pause whose caller is cancelled before the room lock: it is recorded, and only the timer is left to apply it. */
+    private suspend fun NearbyHost<*, *, *>.pauseByACancelledCaller() = coroutineScope {
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            pause {
+                coroutineContext[Job]!!.cancel()
+                yield() // throws: this caller never takes the room lock
+            }
+        }
+    }
+
+    /** Runs [check] on an opened host in a game, at 4 s of its 10 s turn; then the timer must have applied the pause. */
+    private fun withTimerRunning(prepare: (NearbyHost<*, *, *>) -> Unit, check: suspend () -> Unit) = runBlocking<Unit> {
         val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
         val t = AtomicLong()
         timed.elapsed = { t.get() }
+        prepare(timed)
         try {
             timed.open(bindHost = LOOPBACK)
             withTimeout(20.seconds) {
                 timed.addBot()
                 timed.canStart.first { it }
-                timed.startGame(seed = 3) // the host's turn ends at 10 000
+                timed.startGame(seed = 3)
                 timed.turnTimer.first { it != null }
                 t.set(4_000)
-                kotlinx.coroutines.delay(100) // the timer has taken the start's wake and now sleeps up to a second
-                launch(start = CoroutineStart.UNDISPATCHED) {
-                    timed.pause {
-                        coroutineContext[Job]!!.cancel()
-                        yield() // throws: this caller never takes the room lock
-                    }
-                }.join()
-                assertNotNull(withTimeoutOrNull(300) { timed.turnTimer.first { it == null }; true }, "the timer did not apply the pause at once")
+                check()
+                timed.turnTimer.first { it == null }
                 assertTrue(timed.view.value!!.pile.isEmpty())
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // the pause comes while the timer sleeps: its wake signal ends that sleep
+    fun givenTheTimerSleeps_whenAPauseCallerIsCancelledBeforeTheRoomLock_thenThePauseWakesTheTimer() {
+        val armed = AtomicBoolean()
+        val recorded = AtomicBoolean()
+        val woken = CompletableDeferred<Boolean>()
+        withTimerRunning({ host ->
+            host.beforeTimerSleep = {
+                if (armed.compareAndSet(true, false)) {
+                    host.pauseByACancelledCaller()
+                    recorded.set(true)
+                }
+            }
+            host.afterTimerTick = { if (recorded.compareAndSet(true, false)) woken.complete(it) }
+        }) {
+            armed.set(true)
+            assertTrue(woken.await(), "the timer slept its full time with a pause waiting")
+        }
+    }
+
+    @Test // the pause comes as a tick ends, which takes its wake signal: the timer must not sleep on it
+    fun givenATickTakesTheWakeSignalOfAPause_whenTheTimerChoosesItsNextWait_thenItDoesNotSleep() {
+        val armed = AtomicBoolean()
+        val recorded = AtomicBoolean()
+        val wait = CompletableDeferred<Long>()
+        withTimerRunning({ host ->
+            host.afterTimerTick = {
+                if (armed.compareAndSet(true, false)) {
+                    host.pauseByACancelledCaller()
+                    recorded.set(true)
+                }
+            }
+            host.beforeTimerSleep = { if (recorded.compareAndSet(true, false)) wait.complete(it) }
+        }) {
+            armed.set(true)
+            assertEquals(0L, wait.await())
         }
     }
 
