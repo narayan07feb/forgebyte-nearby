@@ -1,5 +1,6 @@
 package com.forgebyte.nearby
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -7,10 +8,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
@@ -29,6 +33,8 @@ class TimerGameErrorTest {
     private val errors = Collections.synchronizedList(mutableListOf<Throwable>())
     private val traced = Collections.synchronizedList(mutableListOf<String>())
     private val tries = Collections.synchronizedList(mutableListOf<Long>()) // ms of each bot move the timer asked for
+    @Volatile private var hostMoves: () -> Unit = {} // runs inside the game's apply for the host's move, under the room lock
+    @Volatile private var timerSleeps: suspend () -> Unit = {} // runs in the timer, after it read its next wait
     private lateinit var scope: CoroutineScope
     private lateinit var host: NearbyHost<FakeState, FakeMove, FakeView>
 
@@ -44,7 +50,7 @@ class TimerGameErrorTest {
         val left = ArrayDeque(throws.toList())
         val game = object : FakeGame(cardsEach = 6) {
             override fun apply(state: FakeState, seat: Int, move: FakeMove): Result<FakeState> {
-                if (seat != 0) {
+                if (seat == 0) hostMoves() else {
                     tries += t0.elapsedNow().inWholeMilliseconds
                     left.removeFirstOrNull()?.let { throw it }
                 }
@@ -57,6 +63,7 @@ class TimerGameErrorTest {
         )
         traceSink = { if ("game error" in it) traced += it }
         host = NearbyHost(game, Harness.config(botDelayMs = 50), scope)
+        host.beforeTimerSleep = { timerSleeps() }
         host.open(bindHost = LOOPBACK)
         host.addBot()
         host.canStart.first { it }
@@ -128,6 +135,33 @@ class TimerGameErrorTest {
             delay(1_300)
             assertEquals(seen, tries.size, "no bot move after the host left")
             assertEquals(1, errors.size, "leaving is not an error: $errors")
+        }
+    }
+
+    @Test // cancelled inside the tick itself: the timer waits for the room lock, which a slow host move holds
+    fun givenTheTimerWaitsForTheRoom_whenTheAppsScopeEnds_thenThatIsNotReportedAsAGameError() = runBlocking<Unit> {
+        val inMove = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        try {
+            withTimeout(20.seconds) {
+                hostWhoseBotThrows()
+                val mine = host.seqView.first { it!!.view.pile.size == 2 }!!
+                hostMoves = { inMove.complete(Unit); release.await() }
+                timerSleeps = {
+                    if (!inMove.isCompleted) {
+                        this@runBlocking.launch(Dispatchers.IO) { host.move(FakeMove(mine.view.hand.first()), seenSeq = mine.seq) }
+                        inMove.await()
+                    }
+                }
+                inMove.await()
+                delay(1_300) // the timer sleeps a second at most, then waits for the room
+                scope.cancel()
+                scope.coroutineContext.job.join()
+                assertEquals(emptyList<Throwable>(), errors)
+                assertEquals(emptyList<String>(), traced)
+            }
+        } finally {
+            release.countDown()
         }
     }
 }
