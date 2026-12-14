@@ -190,11 +190,11 @@ public class Room<S, M, V>(
         return out
     }
 
-    /** [tick] for the host: an error in the due work goes to [dueError] and not to the caller. */
+    /** [tick] for the host: an error in the due work goes to [afterDueWork] and not to the caller. */
     internal fun playDueWork(): List<RoomOutput> = step {}
 
-    /** The first error of due work that a room call other than [tick] met. The host takes it, reports it and clears it. */
-    internal var dueError: Throwable? = null
+    /** Told after each room call's due work, [tick]'s apart, what the game threw in it; null when all went well. */
+    internal var afterDueWork: (Throwable?) -> Unit = {}
 
     /** True between [pause] and [resume]. */
     public val isPaused: Boolean get() = pausedAt != null
@@ -351,13 +351,13 @@ public class Room<S, M, V>(
     /**
      * One room call: the work already due, then [block]. All or nothing: when a game call in [block] throws, the room is
      * as it was before the call and the error goes to the caller. An error in the due work is not this caller's: that
-     * work is undone and stays due, and the error goes to [dueError].
+     * work is undone and stays due, and the error goes to [afterDueWork].
      */
     private inline fun step(block: () -> Unit): List<RoomOutput> {
         out = mutableListOf()
         if (phase != Phase.CLOSED) {
             undoOnError {
-                undoOnError(::playDue)?.let { if (dueError == null) dueError = it }
+                afterDueWork(undoOnError(::playDue))
                 block()
             }?.let { throw it }
         }

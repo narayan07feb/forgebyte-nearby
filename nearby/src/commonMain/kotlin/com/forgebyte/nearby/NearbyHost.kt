@@ -13,6 +13,7 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlin.coroutines.cancellation.CancellationException
@@ -59,7 +60,10 @@ public class NearbyHost<S, M, V>(
     internal var elapsed: () -> Long = { started.elapsedNow().inWholeMilliseconds }
     private val away = AwayLog { elapsed() }
     private val checkCodes = mutableMapOf<String, String>() // read by the room under the lock
-    private val room = Room(game, config, clock = away::now, checkCodeOf = { checkCodes[it] ?: "" }).also { it.liveClock = away::live }
+    private val room = Room(game, config, clock = away::now, checkCodeOf = { checkCodes[it] ?: "" }).also {
+        it.liveClock = away::live
+        it.afterDueWork = ::afterDueWork
+    }
     private val lock = Mutex()
     private val outboxes = mutableMapOf<String, Channel<String>>()
     private var hostKey: HostKey? = null
@@ -79,8 +83,8 @@ public class NearbyHost<S, M, V>(
     internal var afterTimerTick: suspend (woken: Boolean) -> Unit = {} // tests record a pause here, where its wake signal is taken next
     internal var afterGameError = 1.seconds // tests make it long, to see what ends the wait
     private val reported = mutableSetOf<KClass<*>>() // used under [lock]
-    /** The timer plays no due work before this, as it failed less than [afterGameError] ago, unless a pause or resume waits. */
-    @Volatile private var rest = TimeSource.Monotonic.markNow()
+    /** The timer plays no due work before this: the last try failed less than [afterGameError] ago. Used under [lock]. */
+    private var rest = TimeSource.Monotonic.markNow()
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
     @Volatile internal var beforeAnswerLock: suspend () -> Unit = {} // tests park an answer here: the last step before the room lock
@@ -153,9 +157,8 @@ public class NearbyHost<S, M, V>(
                 }
                 beforeTimerSleep(wait)
                 val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
-                if (away.waiting == 0 && rest.hasNotPassedNow()) continue
                 try {
-                    act { playDueWork() }
+                    act { if (rest.hasNotPassedNow()) emptyList() else playDueWork() } // a pause or resume that waits goes first
                 } catch (e: Throwable) { // the work is done, but the host's screen could not read its view
                     ensureActive() // a cancelled timer ends
                     lock.withLock { report(e) }
@@ -168,13 +171,18 @@ public class NearbyHost<S, M, V>(
         return bound
     }
 
+    private fun afterDueWork(error: Throwable?) {
+        rest = TimeSource.Monotonic.markNow() + if (error == null) Duration.ZERO else afterGameError // still due: do not spin on it
+        error?.let(::report)
+    }
+
     /**
      * A game error that no caller gets: the app's handler gets it, once per class in this room, as a bug that repeats
-     * every second would fill the app's crash reports. Not on the timer itself, which a slow handler must not hold up.
+     * every second would fill the app's crash reports. On a thread of its own, as a slow handler must not hold up the room.
      */
     private fun report(e: Throwable) {
         if (!reported.add(e::class)) return
-        scope.launch {
+        scope.launch(Dispatchers.Default) {
             trace("host: game error in the timer: ${errorName(e)}")
             runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
         }
@@ -381,9 +389,6 @@ public class NearbyHost<S, M, V>(
             send(room.call())
             true
         }
-        val e = room.dueError.also { room.dueError = null }
-        rest = TimeSource.Monotonic.markNow() + if (e == null) Duration.ZERO else afterGameError // that work is still due: do not spin on it
-        e?.let(::report)
         _canStart.value = room.canStart
         _joinRequests.value = room.joinRequests
         wake.trySend(Unit)

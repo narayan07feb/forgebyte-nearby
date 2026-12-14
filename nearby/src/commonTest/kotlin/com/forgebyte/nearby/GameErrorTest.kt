@@ -129,11 +129,13 @@ class GameErrorTest {
             val t = lobby(2, 1_000, 10_000, Fragile()).apply { botIsDue() }
             val was = t.seen()
             t.game.arm(n)
+            var told: Throwable? = null
+            t.h.room.afterDueWork = { told = it }
             val out = t.h.room.declineRequest(99, "none")
             if (!t.game.thrown) break
             assertEquals(emptyList(), out, "game call $n")
             assertEquals(was, t.seen(), "game call $n")
-            assertEquals("game bug", t.h.room.dueError?.message, "the host hears of it, also when the next try goes well")
+            assertEquals("game bug", told?.message, "the host hears of it, also when the next try goes well")
             n++
         }
         assertTrue(n > 6)
@@ -207,5 +209,19 @@ class GameErrorTest {
             assertFalse(t.h.room.isPaused)
             assertEquals(66_000L, t.h.room.nextWakeAt)
         }
+    }
+
+    @Test
+    fun givenAnErrorAfterTheClocksMoved_whenTheHostResumes_thenTheRoomIsStillPausedAndTheNextResumeGivesTheRightTime() {
+        var bug = false
+        val h = Harness(object : FakeGame() { override val gameId get() = if (bug) error("game bug") else "fake" }, Harness.config(turnTimeoutMs = 10_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.start(seed = 3)
+        h.now = 4_000; h.room.pause()
+        h.now = 60_000; bug = true
+        assertFailsWith<IllegalStateException> { h.room.resume() }
+        assertTrue(h.room.isPaused)
+        h.now = 70_000; bug = false
+        h.room.resume()
+        assertEquals(76_000L, h.room.nextWakeAt)
     }
 }
