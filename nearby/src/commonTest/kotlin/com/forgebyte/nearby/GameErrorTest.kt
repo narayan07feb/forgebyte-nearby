@@ -208,8 +208,9 @@ class GameErrorTest {
             assertFalse(away.to("a").filterIsInstance<HostMsg.LobbyUpdate>().last().lobby.seats[0].connected)
             t.h.now = 60_000
             game.arm(throwAt)
-            t.h.room.resume()
+            val back = t.h.room.resume()
             assertTrue(game.thrown)
+            assertEquals(0, (away + back).count { it is RoomOutput.Send && it.msg is HostMsg.View }, "no half set of views")
             assertFalse(t.h.room.isPaused)
             assertEquals(66_000L, t.h.room.nextWakeAt)
             assertEquals(listOf<String?>("game bug", "game bug"), told)

@@ -301,7 +301,8 @@ class TimerGameErrorTest {
                 if (inView) hostWhoseBotThrows() else hostWhoseBotThrows(IllegalStateException("a"))
                 until { tries.isNotEmpty() && host.jobsDoneForTest() }
                 host.leave()
-                assertEquals(0, reports.held.size)
+                reports.runAll()
+                assertEquals(emptyList<Any>(), errors + traced)
             }
         }
     }
