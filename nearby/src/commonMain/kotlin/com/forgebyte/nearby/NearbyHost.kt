@@ -17,7 +17,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -138,19 +137,23 @@ public class NearbyHost<S, M, V>(
         stopServer = { server.stopSuspend(500, 1_000) }
         // Wake exactly when the room next has something due (a paced bot move, a turn deadline), at least every second,
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
-        jobs += scope.launch {
+        if (jobs.isEmpty()) jobs += scope.launch { // one timer per host, also when open() is called again
+            var rest = TimeSource.Monotonic.markNow() // after a game error: no tick before this, unless a pause or resume waits
             while (isActive) {
                 // Only how long to sleep: the tick itself takes its time in act(), after any pause or resume that waits.
                 // A change that waits goes now: the last tick may have taken its wake signal.
-                val wait = lock.withLock { if (away.waiting > 0) 0L else room.nextWakeAt?.let(away::until) } ?: 1_000
+                val wait = lock.withLock {
+                    if (away.waiting > 0) 0L else maxOf(room.nextWakeAt?.let(away::until) ?: 1_000, -rest.elapsedNow().inWholeMilliseconds)
+                }
                 beforeTimerSleep(wait)
                 val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
+                if (away.waiting == 0 && rest.hasNotPassedNow()) continue
                 try {
                     act { tick() }
                 } catch (e: Throwable) {
                     ensureActive() // a cancelled timer ends; a cancellation the game threw itself is an error like any other
                     report(e)
-                    delay(AFTER_GAME_ERROR) // the same work is still due: without this the timer would spin on it
+                    rest = TimeSource.Monotonic.markNow() + AFTER_GAME_ERROR // the same work is still due: do not spin on it
                     continue
                 }
                 afterTimerTick(woken)
@@ -162,12 +165,13 @@ public class NearbyHost<S, M, V>(
 
     /**
      * The game threw in the timer: the app's handler gets the error, once per kind in this room, as a bug that repeats
-     * every second would fill the app's crash reports. The trace has no message: it may hold a card or a name.
+     * every second would fill the app's crash reports. The trace has no message: it may hold a card or a name. A sink or
+     * a handler that throws does not stop the other one or the timer.
      */
     private fun report(e: Throwable) {
         if (!reported.add(e::class)) return
-        trace("host: game error in the timer: ${e::class.simpleName}")
-        scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e)
+        runCatching { trace("host: game error in the timer: ${e::class.simpleName}") }
+        runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
     }
 
     /** What a joiner types or scans when discovery does not work on this network. Call after [open]. */

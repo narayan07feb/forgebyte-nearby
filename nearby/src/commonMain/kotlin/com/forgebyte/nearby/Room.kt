@@ -114,6 +114,9 @@ public class Room<S, M, V>(
     private var turnSeat: Int? = null
     private var turnDeadline: Long? = null
 
+    /** What [update] still has to do: the game changed, but a game call threw before the plans and views followed. */
+    private var unfinished: (() -> Unit)? = null
+
     public var phase: Phase = Phase.LOBBY
         private set
 
@@ -130,7 +133,7 @@ public class Room<S, M, V>(
      * out. Null when nothing is waiting. The transport sleeps until then.
      */
     public val nextWakeAt: Long?
-        get() = if (isPaused) null else (listOfNotNull(botAt, turnDeadline) +
+        get() = if (isPaused) null else if (unfinished != null) 0 else (listOfNotNull(botAt, turnDeadline) +
             seats.mapNotNull { s -> s.droppedAt?.let { it + config.reconnectWindowMs } } +
             pending.map { it.at + config.requestTimeoutMs }).minOrNull()
 
@@ -172,7 +175,7 @@ public class Room<S, M, V>(
     }
 
     /** Call about once a second so dropped seats past the reconnect window are freed or taken over by a bot. */
-    public fun tick(): List<RoomOutput> = step {}
+    public fun tick(): List<RoomOutput> = step { unfinished?.let(::update) }
 
     /** True between [pause] and [resume]. */
     public val isPaused: Boolean get() = pausedAt != null
@@ -413,8 +416,7 @@ public class Room<S, M, V>(
         if (returning) seats[seat].apply { kind = SeatKind.PLAYER; takenOver = false }
         welcome(seat)
         if (returning) {
-            schedule()
-            changed()
+            if (unfinished != null) advance() else update { schedule(); changed() }
         } else if (phase != Phase.LOBBY) {
             sendView(seat)
         }
@@ -523,10 +525,24 @@ public class Room<S, M, V>(
      */
     private fun advance(mover: Int? = null) {
         // The turn may leave the clock's seat and come back within these moves: that is a new turn, with a new clock.
-        var turnLeft = turnAway()
-        if (config.botDelayMs == 0L) runBots { if (!turnLeft) turnLeft = turnAway() }
-        schedule(restartClockFor = mover, turnMoved = turnLeft)
-        changed()
+        var turnLeft = unfinished != null // moves whose update a game error stopped may have taken the turn away too
+        update {
+            if (!turnLeft) turnLeft = turnAway()
+            if (config.botDelayMs == 0L) runBots { if (!turnLeft) turnLeft = turnAway() }
+            schedule(restartClockFor = mover, turnMoved = turnLeft)
+            changed()
+        }
+    }
+
+    /**
+     * Runs [steps], which bring the plans and views up to a changed game. When a game call in them throws, the change is
+     * already made, so they stay [unfinished] and the next [tick] runs them again: else nothing would be due any more and
+     * no player would see the move.
+     */
+    private fun update(steps: () -> Unit) {
+        unfinished = steps
+        steps()
+        unfinished = null
     }
 
     /** Only with a clock to keep, and never asks a finished game whose turn it is. */
@@ -574,6 +590,7 @@ public class Room<S, M, V>(
      */
     private fun fireDue() {
         if (isPaused) return // no turn runs out and no bot moves while the host is away
+        if (unfinished != null) return // what is planned belongs to the game before its last change
         val now = clock()
         val s = state ?: return
         if (phase != Phase.PLAYING) return

@@ -3,23 +3,26 @@ package com.forgebyte.nearby
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import java.util.Collections
-import java.util.concurrent.CountDownLatch
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -33,8 +36,10 @@ class TimerGameErrorTest {
     private val errors = Collections.synchronizedList(mutableListOf<Throwable>())
     private val traced = Collections.synchronizedList(mutableListOf<String>())
     private val tries = Collections.synchronizedList(mutableListOf<Long>()) // ms of each bot move the timer asked for
-    @Volatile private var hostMoves: () -> Unit = {} // runs inside the game's apply for the host's move, under the room lock
-    @Volatile private var timerSleeps: suspend () -> Unit = {} // runs in the timer, after it read its next wait
+    private var botMoves: () -> Unit = {} // runs in the timer's tick, before the bot's move throws
+    private var reporting: () -> Unit = {} // runs in the app's trace sink and in its handler
+    private var timerSleeps: suspend (waitMs: Long) -> Unit = {} // runs in the timer, after it read its next wait
+    private var timerTicked: suspend (woken: Boolean) -> Unit = {}
     private lateinit var scope: CoroutineScope
     private lateinit var host: NearbyHost<FakeState, FakeMove, FakeView>
 
@@ -46,12 +51,13 @@ class TimerGameErrorTest {
     }
 
     /** A host and one bot whose first moves throw [throws], one each; the host has played, so the bot is next. */
-    private suspend fun hostWhoseBotThrows(vararg throws: Throwable, handler: Boolean = true) {
+    private suspend fun hostWhoseBotThrows(vararg throws: Throwable, handler: Boolean = true, opens: Int = 1) {
         val left = ArrayDeque(throws.toList())
         val game = object : FakeGame(cardsEach = 6) {
             override fun apply(state: FakeState, seat: Int, move: FakeMove): Result<FakeState> {
-                if (seat == 0) hostMoves() else {
+                if (seat != 0) {
                     tries += t0.elapsedNow().inWholeMilliseconds
+                    botMoves()
                     left.removeFirstOrNull()?.let { throw it }
                 }
                 return super.apply(state, seat, move)
@@ -59,12 +65,13 @@ class TimerGameErrorTest {
         }
         scope = CoroutineScope(
             SupervisorJob() + Dispatchers.Default +
-                if (handler) CoroutineExceptionHandler { _, e -> errors += e } else EmptyCoroutineContext,
+                if (handler) CoroutineExceptionHandler { _, e -> errors += e; reporting() } else EmptyCoroutineContext,
         )
-        traceSink = { if ("game error" in it) traced += it }
+        traceSink = { if ("game error" in it) { traced += it; reporting() } }
         host = NearbyHost(game, Harness.config(botDelayMs = 50), scope)
-        host.beforeTimerSleep = { timerSleeps() }
-        host.open(bindHost = LOOPBACK)
+        host.beforeTimerSleep = timerSleeps
+        host.afterTimerTick = timerTicked
+        repeat(opens) { host.open(bindHost = LOOPBACK) }
         host.addBot()
         host.canStart.first { it }
         host.startGame(seed = 9)
@@ -128,40 +135,68 @@ class TimerGameErrorTest {
     @Test
     fun givenTheTimerWaitsAfterAThrow_whenTheHostLeaves_thenTheTimerEndsAndReportsNothingMore() = runBlocking<Unit> {
         withTimeout(20.seconds) {
+            val resting = CompletableDeferred<Unit>()
+            timerSleeps = { if (errors.isNotEmpty()) resting.complete(Unit) }
             hostWhoseBotThrows(*Array(5) { IllegalStateException("a") })
-            while (tries.isEmpty()) delay(5)
+            resting.await()
             host.leave()
-            val seen = tries.size
-            delay(1_300)
-            assertEquals(seen, tries.size, "no bot move after the host left")
+            while (!host.jobsDoneForTest()) delay(10)
             assertEquals(1, errors.size, "leaving is not an error: $errors")
         }
     }
 
-    @Test // cancelled inside the tick itself: the timer waits for the room lock, which a slow host move holds
-    fun givenTheTimerWaitsForTheRoom_whenTheAppsScopeEnds_thenThatIsNotReportedAsAGameError() = runBlocking<Unit> {
-        val inMove = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
-        try {
-            withTimeout(20.seconds) {
-                hostWhoseBotThrows()
-                val mine = host.seqView.first { it!!.view.pile.size == 2 }!!
-                hostMoves = { inMove.complete(Unit); release.await() }
-                timerSleeps = {
-                    if (!inMove.isCompleted) {
-                        this@runBlocking.launch(Dispatchers.IO) { host.move(FakeMove(mine.view.hand.first()), seenSeq = mine.seq) }
-                        inMove.await()
+    @Test // cancelled inside the tick itself, where the cancel comes out of the same catch as a game error
+    fun givenTheAppsScopeEndsDuringATick_whenTheTickThrows_thenTheTimerEndsAndNothingIsReported() = runBlocking<Unit> {
+        withTimeout(20.seconds) {
+            botMoves = { scope.cancel() }
+            hostWhoseBotThrows(IllegalStateException("a"))
+            while (tries.isEmpty()) delay(5)
+            while (!host.jobsDoneForTest()) delay(10)
+            assertEquals(emptyList<Throwable>(), errors)
+            assertEquals(emptyList<String>(), traced)
+        }
+    }
+
+    @Test
+    fun givenASinkAndAHandlerThatThrow_whenABotMoveThrows_thenBothAreCalledAndTheTimerGoesOn() = runBlocking<Unit> {
+        withTimeout(20.seconds) {
+            reporting = { error("the app's own bug") }
+            hostWhoseBotThrows(IllegalStateException("a"))
+            theGameGoesOn()
+            assertEquals(1, traced.size)
+            assertEquals(1, errors.size)
+        }
+    }
+
+    @Test // the pause has no other caller left to apply it: the rest after an error must not hold it back
+    fun givenTheTimerRestsAfterAThrow_whenAPauseCallerIsCancelledBeforeTheRoomLock_thenTheTimerAppliesItBeforeTheRestEnds() = runBlocking<Unit> {
+        withTimeout(20.seconds) {
+            val rest = CompletableDeferred<Long>()
+            val afterPause = CompletableDeferred<Boolean>()
+            timerSleeps = { wait ->
+                if (errors.isNotEmpty() && rest.complete(wait)) {
+                    coroutineScope {
+                        launch(start = CoroutineStart.UNDISPATCHED) {
+                            host.pause { coroutineContext[Job]!!.cancel(); yield() } // throws: this caller never takes the lock
+                        }
                     }
                 }
-                inMove.await()
-                delay(1_300) // the timer sleeps a second at most, then waits for the room
-                scope.cancel()
-                scope.coroutineContext.job.join()
-                assertEquals(emptyList<Throwable>(), errors)
-                assertEquals(emptyList<String>(), traced)
             }
-        } finally {
-            release.countDown()
+            timerTicked = { if (rest.isCompleted) afterPause.complete(it) }
+            hostWhoseBotThrows(IllegalStateException("a"))
+            assertTrue(rest.await() > 0, "the timer did not rest after the throw")
+            assertTrue(afterPause.await(), "the pause's signal did not end the rest")
+            assertFalse(host.lobby.value.seats[0].connected, "the pause is applied")
+        }
+    }
+
+    @Test
+    fun givenOpenWasCalledTwice_whenAMoveThrowsAgainAndAgain_thenOneTimerRetriesIt() = runBlocking<Unit> {
+        withTimeout(20.seconds) {
+            hostWhoseBotThrows(IllegalStateException("a1"), IllegalStateException("a2"), IllegalStateException("a3"), opens = 2)
+            theGameGoesOn()
+            assertASecondBetween(tries.take(4))
+            assertEquals(1, errors.size)
         }
     }
 }
