@@ -378,7 +378,7 @@ class LoopbackTest {
                         yield() // throws: this caller never takes the room lock
                     }
                 }.join()
-                assertNotNull(withTimeoutOrNull(300) { timed.turnTimer.first { it == null } }, "the timer did not apply the pause at once")
+                assertNotNull(withTimeoutOrNull(300) { timed.turnTimer.first { it == null }; true }, "the timer did not apply the pause at once")
                 assertTrue(timed.view.value!!.pile.isEmpty())
             }
         } finally {
