@@ -22,6 +22,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -396,16 +397,20 @@ class LoopbackTest {
     @Test // the pause comes while the timer sleeps: its wake signal ends that sleep
     fun givenTheTimerSleeps_whenAPauseCallerIsCancelledBeforeTheRoomLock_thenThePauseWakesTheTimer() {
         val armed = AtomicBoolean()
+        val drained = AtomicBoolean() // a tick after the setup has ended: it takes any signal the setup left
         val recorded = AtomicBoolean()
         val woken = CompletableDeferred<Boolean>()
         withTimerRunning({ host ->
             host.beforeTimerSleep = {
-                if (armed.compareAndSet(true, false)) {
+                if (drained.compareAndSet(true, false)) {
                     host.pauseByACancelledCaller()
                     recorded.set(true)
                 }
             }
-            host.afterTimerTick = { if (recorded.compareAndSet(true, false)) woken.complete(it) }
+            host.afterTimerTick = {
+                if (recorded.compareAndSet(true, false)) woken.complete(it)
+                if (armed.compareAndSet(true, false)) drained.set(true)
+            }
         }) {
             armed.set(true)
             assertTrue(woken.await(), "the timer slept its full time with a pause waiting")
@@ -417,8 +422,10 @@ class LoopbackTest {
         val armed = AtomicBoolean()
         val recorded = AtomicBoolean()
         val wait = CompletableDeferred<Long>()
+        val woken = CompletableDeferred<Boolean>()
         withTimerRunning({ host ->
             host.afterTimerTick = {
+                if (wait.isCompleted) woken.complete(it)
                 if (armed.compareAndSet(true, false)) {
                     host.pauseByACancelledCaller()
                     recorded.set(true)
@@ -428,6 +435,7 @@ class LoopbackTest {
         }) {
             armed.set(true)
             assertEquals(0L, wait.await())
+            assertFalse(woken.await(), "the signal was still there, so this did not test a tick that took it")
         }
     }
 
