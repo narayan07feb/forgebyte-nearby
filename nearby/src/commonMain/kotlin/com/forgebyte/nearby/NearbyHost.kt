@@ -14,6 +14,7 @@ import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlin.coroutines.cancellation.CancellationException
@@ -178,11 +179,12 @@ public class NearbyHost<S, M, V>(
 
     /**
      * A game error that no caller gets: the app's handler gets it, once per class in this room, as a bug that repeats
-     * every second would fill the app's crash reports. On a thread of its own, as a slow handler must not hold up the room.
+     * every second would fill the app's crash reports. In a scope and on a thread of its own:
+     * a slow handler must not hold up the room, and an app that ends its scope right after the error still hears of it.
      */
     private fun report(e: Throwable) {
-        if (!reported.add(e::class)) return
-        scope.launch(Dispatchers.Default) {
+        if (!scope.isActive || !reported.add(e::class)) return
+        CoroutineScope(Dispatchers.IO).launch {
             trace("host: game error in the timer: ${errorName(e)}")
             runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
         }

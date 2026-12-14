@@ -158,7 +158,9 @@ class GameErrorTest {
     /** Host and "a", with the host's turn run out and a game that throws on it until [fixed] is called. */
     private class Stuck {
         var bug = true
+        var moveBug = false // a's own move throws
         private val game = object : FakeGame() {
+            override fun apply(state: FakeState, seat: Int, move: FakeMove) = if (moveBug && seat == 1) error("game bug") else super.apply(state, seat, move)
             override fun botMove(state: FakeState, seat: Int) = if (bug) error("game bug") else super.botMove(state, seat)
             override fun currentSeat(state: FakeState, seatCount: Int) = state.turn // the default asks botMove
         }
@@ -208,6 +210,24 @@ class GameErrorTest {
             assertTrue(game.thrown)
             assertFalse(t.h.room.isPaused)
             assertEquals(66_000L, t.h.room.nextWakeAt)
+        }
+    }
+
+    @Test // else the host would end its wait for work that is due again
+    fun givenDueWorkThatGoesWell_whenTheCallItselfIsUndone_thenTheHostIsNotToldThatItWentWell() {
+        with(Stuck()) {
+            val told = mutableListOf<Throwable?>()
+            h.room.afterDueWork = { told += it }
+            h.room.declineRequest(99, "none")
+            assertEquals("game bug", told.single()?.message)
+            bug = false
+            moveBug = true
+            val move = NearbyProtocol.json.encodeToJsonElement(FakeMove.serializer(), FakeMove(h.room.state!!.hands[1].first()))
+            // The host's due turn goes well, then a's own move throws.
+            assertFailsWith<IllegalStateException> { h.room.onMessage("a", ClientMsg.Move(move, null)) }
+            assertEquals(1, told.size)
+            h.room.declineRequest(99, "none")
+            assertEquals(null, told[1])
         }
     }
 

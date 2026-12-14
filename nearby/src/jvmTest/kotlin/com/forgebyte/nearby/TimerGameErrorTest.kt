@@ -49,6 +49,8 @@ class TimerGameErrorTest {
     private var handling: () -> Unit = {} // runs in the app's handler
     private var reporting: () -> Unit = {} // runs in the app's trace sink and in its handler
     private var timerSleeps: suspend (waitMs: Long) -> Unit = {} // runs in the timer, after it read its next wait
+    @Volatile private var sleeps = 0 // how often the timer went to sleep
+    @Volatile private var viewBug = false // the host cannot read back its next view
     private lateinit var scope: CoroutineScope
     private lateinit var host: NearbyHost<FakeState, FakeMove, FakeView>
 
@@ -71,6 +73,13 @@ class TimerGameErrorTest {
                 }
                 return super.apply(state, seat, move)
             }
+
+            override val viewSerializer = object : KSerializer<FakeView> by FakeView.serializer() {
+                override fun deserialize(decoder: Decoder): FakeView {
+                    if (viewBug) { viewBug = false; error("view bug") }
+                    return FakeView.serializer().deserialize(decoder)
+                }
+            }
         }
         scope = CoroutineScope(
             SupervisorJob() + Dispatchers.Default +
@@ -79,7 +88,7 @@ class TimerGameErrorTest {
         NearbyTrace.sink = { if ("game error" in it) { traced += it; reporting() } }
         host = NearbyHost(game, Harness.config(botDelayMs = 50), scope)
         host.afterGameError = afterGameError
-        host.beforeTimerSleep = timerSleeps
+        host.beforeTimerSleep = { timerSleeps(it); sleeps++ }
         host.open(bindHost = LOOPBACK)
         host.addBot()
         host.canStart.first { it }
@@ -216,6 +225,10 @@ class TimerGameErrorTest {
             afterGameError = 1.hours
             hostWhoseBotThrows(*Array(9) { IllegalStateException("a") })
             until { errors.size == 1 }
+            host.kick(99) // tries it again, and wakes the timer, which must not
+            val n = sleeps
+            until { sleeps >= n + 2 }
+            assertEquals(2, tries.size)
             host.pause()
             assertFalse(host.lobby.value.seats[0].connected)
             host.resume()
@@ -232,15 +245,49 @@ class TimerGameErrorTest {
         }
     }
 
-    @Test // cancelled inside the tick itself, where the cancel comes out of the same catch as a game error
+    @Test
+    fun givenAViewTheHostCannotReadBack_whenTheTimerPlaysABotMove_thenItIsReportedAndTheTimerGoesOn() = runBlocking<Unit> {
+        withTimeout(20.seconds) {
+            botMoves = { viewBug = true }
+            hostWhoseBotThrows()
+            until { errors.size == 1 }
+            assertEquals("view bug", errors.single().message)
+            val n = sleeps
+            until { sleeps >= n + 2 }
+        }
+    }
+
+    @Test // cancelled inside the tick itself: in the game's own call, and where the timer catches what the host cannot read
     fun givenTheAppsScopeEndsDuringATick_whenTheTickThrows_thenTheTimerEndsAndNothingIsReported() = runBlocking<Unit> {
         withTimeout(20.seconds) {
-            botMoves = { scope.cancel() }
-            hostWhoseBotThrows(IllegalStateException("a"))
-            while (tries.isEmpty()) delay(5)
-            while (!host.jobsDoneForTest()) delay(10)
-            assertEquals(emptyList<Throwable>(), errors)
-            assertEquals(emptyList<String>(), traced)
+            for (inView in listOf(false, true)) {
+                tries.clear()
+                botMoves = { viewBug = inView; scope.cancel() }
+                if (inView) hostWhoseBotThrows() else hostWhoseBotThrows(IllegalStateException("a"))
+                until { tries.isNotEmpty() && host.jobsDoneForTest() }
+                host.leave()
+                assertEquals(emptyList<Throwable>(), errors)
+                assertEquals(emptyList<String>(), traced)
+            }
+        }
+    }
+
+    @Test
+    fun givenAReportThatWaitsForAThread_whenTheAppsScopeEnds_thenTheAppStillHearsOfTheError() = runBlocking<Unit> {
+        val release = CountDownLatch(1)
+        try {
+            withTimeout(20.seconds) {
+                afterGameError = 1.hours
+                botMoves = { repeat(300) { CoroutineScope(Dispatchers.IO).launch { release.await() } } } // the report queues behind these
+                timerSleeps = { if (it > 1_000) scope.cancel() }
+                hostWhoseBotThrows(IllegalStateException("a"))
+                until { host.jobsDoneForTest() }
+                assertEquals(0, errors.size)
+                release.countDown()
+                until { errors.size == 1 }
+            }
+        } finally {
+            release.countDown()
         }
     }
 

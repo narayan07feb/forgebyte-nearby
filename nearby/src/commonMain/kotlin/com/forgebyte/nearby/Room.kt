@@ -193,7 +193,7 @@ public class Room<S, M, V>(
     /** [tick] for the host: an error in the due work goes to [afterDueWork] and not to the caller. */
     internal fun playDueWork(): List<RoomOutput> = step {}
 
-    /** Told after each room call's due work, [tick]'s apart, what the game threw in it; null when all went well. */
+    /** Told what the game threw in a room call's due work ([tick]'s apart), or null once a call stands whose due work went well. */
     internal var afterDueWork: (Throwable?) -> Unit = {}
 
     /** True between [pause] and [resume]. */
@@ -356,10 +356,12 @@ public class Room<S, M, V>(
     private inline fun step(block: () -> Unit): List<RoomOutput> {
         out = mutableListOf()
         if (phase != Phase.CLOSED) {
+            var failed = false
             undoOnError {
-                afterDueWork(undoOnError(::playDue))
+                undoOnError(::playDue)?.let { failed = true; afterDueWork(it) }
                 block()
             }?.let { throw it }
+            if (!failed) afterDueWork(null)
         }
         return out
     }
