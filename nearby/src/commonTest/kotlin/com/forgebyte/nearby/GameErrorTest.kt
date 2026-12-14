@@ -199,6 +199,8 @@ class GameErrorTest {
         for (throwAt in 1..2) {
             val game = Fragile()
             val t = lobby(0, 0, 10_000, game).apply { h.room.start(seed = 3) }
+            val told = mutableListOf<String?>()
+            t.h.room.onViewError = { told += it.message }
             t.h.now = 4_000
             game.arm(throwAt)
             val away = t.h.room.pause()
@@ -210,6 +212,7 @@ class GameErrorTest {
             assertTrue(game.thrown)
             assertFalse(t.h.room.isPaused)
             assertEquals(66_000L, t.h.room.nextWakeAt)
+            assertEquals(listOf<String?>("game bug", "game bug"), told)
         }
     }
 

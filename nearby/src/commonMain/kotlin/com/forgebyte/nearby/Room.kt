@@ -196,6 +196,9 @@ public class Room<S, M, V>(
     /** Told what the game threw in a room call's due work ([tick]'s apart), or null once a call stands whose due work went well. */
     internal var afterDueWork: (Throwable?) -> Unit = {}
 
+    /** Told what the game threw when it could not make the views after a [pause] or [resume], which stands all the same. */
+    internal var onViewError: (Throwable) -> Unit = {}
+
     /** True between [pause] and [resume]. */
     public val isPaused: Boolean get() = pausedAt != null
     private var pausedAt: Long? = null
@@ -219,7 +222,7 @@ public class Room<S, M, V>(
      * game that cannot make the views does not undo the pause or resume: the countdown follows with the next view.
      */
     private fun resendTurnClock() {
-        if (turnDeadline != null) undoOnError(::resendViews)?.let { trace("room: no views after a pause or resume: ${errorName(it)}") }
+        if (turnDeadline != null) undoOnError(::resendViews)?.let(onViewError)
     }
 
     private fun resendViews() {

@@ -11,6 +11,7 @@ import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,7 @@ public class NearbyHost<S, M, V>(
     private val room = Room(game, config, clock = away::now, checkCodeOf = { checkCodes[it] ?: "" }).also {
         it.liveClock = away::live
         it.afterDueWork = ::afterDueWork
+        it.onViewError = ::report
     }
     private val lock = Mutex()
     private val outboxes = mutableMapOf<String, Channel<String>>()
@@ -82,6 +84,7 @@ public class NearbyHost<S, M, V>(
     internal var beforeTimerSleep: suspend (waitMs: Long) -> Unit = {} // tests read the timer's next wait, or record a pause after it was chosen
     internal var afterTimerTick: suspend (woken: Boolean) -> Unit = {} // tests record a pause here, where its wake signal is taken next
     internal var afterGameError = 1.seconds // tests make it long, to see what ends the wait
+    internal var reportsOn: CoroutineDispatcher = Dispatchers.IO // tests hold reports back here
     private val reported = mutableSetOf<KClass<*>>() // used under [lock]
     /** The timer plays no due work before this: the last try failed less than [afterGameError] ago. Used under [lock]. */
     private var rest = TimeSource.Monotonic.markNow()
@@ -179,9 +182,9 @@ public class NearbyHost<S, M, V>(
      */
     private fun report(e: Throwable) {
         if (!scope.isActive || !reported.add(e::class)) return
-        CoroutineScope(Dispatchers.IO).launch {
-            trace("host: game error in the timer: ${errorName(e)}")
+        CoroutineScope(reportsOn).launch {
             runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
+            trace("host: game error: ${errorName(e)}")
         }
     }
 
@@ -382,7 +385,13 @@ public class NearbyHost<S, M, V>(
     private fun hold(follow: Boolean, onError: (Throwable) -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
         val ran = try {
             if (follow) {
-                away.follow({ gone -> send(if (gone) room.pause() else room.resume()) }) { send(room.call()) }
+                away.follow({ gone ->
+                    try {
+                        send(if (gone) room.pause() else room.resume())
+                    } catch (e: Throwable) { // not an error of [call], which may be another caller's
+                        report(e)
+                    }
+                }) { send(room.call()) }
             } else {
                 send(room.call())
                 true
