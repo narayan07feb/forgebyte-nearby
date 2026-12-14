@@ -195,8 +195,8 @@ public class Room<S, M, V>(
      * The host's app went to the background or its screen turned off (ceo, 16 Nov 2026): the whole room clock stops.
      * No joiner is freed or put to a bot, no turn runs out, no bot moves and no join request times out while the host
      * itself is away, and joiners see the host's seat as not connected. Views sent while paused carry no turn clock, so
-     * no screen counts down. A turn, a bot move or a join request that starts while paused gets its full time from the
-     * [resume].
+     * no screen counts down. A turn, a bot move planned with a bot delay or a join request that starts while paused gets
+     * its full time from the [resume].
      */
     public fun pause(): List<RoomOutput> = step {
         if (isPaused) return@step
@@ -208,7 +208,8 @@ public class Room<S, M, V>(
     /**
      * The host is back: the turn deadline, a planned bot move and each join request keep the time they had left, and
      * every away seat gets a fresh full reconnect window from now. While a turn clock runs, every seat gets its view
-     * again with the time left. Without a [pause] it only does what any room call does first: the work already due.
+     * again with the time left; a clock already run out gets no countdown, and the next room call plays it. Without a
+     * [pause] it only does what any room call does first: the work already due.
      */
     public fun resume(): List<RoomOutput> = step {
         val at = pausedAt ?: return@step
