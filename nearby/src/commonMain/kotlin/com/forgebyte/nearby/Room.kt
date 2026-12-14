@@ -391,7 +391,7 @@ public class Room<S, M, V>(
         val seats0 = seats.map { it.copy() }
         val pending0 = pending.map { it.copy(shownCodes = it.shownCodes.toMutableSet()) }
         val (nextRequest0, pausedAt0) = nextRequest to pausedAt
-        val out0 = out.size
+        val (out0, outSize0) = out to out.size
         val (phase0, state0, plan0) = Triple(phase, state, plan)
         val (botAt0, turnSeat0, turnDeadline0) = Triple(botAt, turnSeat, turnDeadline)
         val (seq0, gameSeq0) = seq to gameSeq
@@ -399,7 +399,7 @@ public class Room<S, M, V>(
             seats.clear(); seats += seats0
             pending.clear(); pending += pending0
             nextRequest = nextRequest0; pausedAt = pausedAt0
-            out.subList(out0, out.size).clear()
+            out = out0; out.subList(outSize0, out.size).clear()
             phase = phase0; state = state0; plan = plan0
             botAt = botAt0; turnSeat = turnSeat0; turnDeadline = turnDeadline0
             seq = seq0; gameSeq = gameSeq0

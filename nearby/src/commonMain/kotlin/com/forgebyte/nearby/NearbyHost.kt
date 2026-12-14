@@ -160,8 +160,8 @@ public class NearbyHost<S, M, V>(
                 }
                 beforeTimerSleep(wait)
                 val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
-                // A pause or resume that waits goes first. An error here: the host's screen could not read its view.
-                act(onError = ::report) { if (rest.hasNotPassedNow()) emptyList() else playDueWork() }
+                // A pause or resume that waits goes first.
+                act { if (rest.hasNotPassedNow()) emptyList() else playDueWork() }
                 afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
             }
@@ -182,10 +182,9 @@ public class NearbyHost<S, M, V>(
      */
     private fun report(e: Throwable) {
         if (!scope.isActive || !reported.add(e::class)) return
-        CoroutineScope(reportsOn).launch {
-            runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
-            trace("host: game error: ${errorName(e)}")
-        }
+        val own = CoroutineScope(reportsOn) // two launches: neither callback waits for the other
+        own.launch { trace("host: game error: ${errorName(e)}") }
+        own.launch { runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) } }
     }
 
     /** What a joiner types or scans when discovery does not work on this network. Call after [open]. */
@@ -375,29 +374,24 @@ public class NearbyHost<S, M, V>(
      * Runs [call] under the room lock, after every pause and resume recorded before its time: those go first, in order,
      * each at its own time, each step's messages sent before the next. One hold of the lock applies a bounded number of
      * them; with more, this lets go of the lock and comes again, and [call] runs only in a hold where none waits. With
-     * [follow] false (leaving) [call] runs at once. [onError] gets what a room call throws, still under the lock.
+     * [follow] false (leaving) [call] runs at once.
      */
-    private suspend fun act(follow: Boolean = true, onError: (Throwable) -> Unit = { throw it }, call: Room<S, M, V>.() -> List<RoomOutput>) {
-        while (!lock.withLock { hold(follow, onError, call) }) yield()
+    private suspend fun act(follow: Boolean = true, call: Room<S, M, V>.() -> List<RoomOutput>) {
+        while (!lock.withLock { hold(follow, call) }) yield()
     }
 
     /** One hold of the room lock for [act]; false when [call] did not run yet. */
-    private fun hold(follow: Boolean, onError: (Throwable) -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
-        val ran = try {
-            if (follow) {
-                away.follow({ gone ->
-                    try {
-                        send(if (gone) room.pause() else room.resume())
-                    } catch (e: Throwable) { // not an error of [call], which may be another caller's
-                        report(e)
-                    }
-                }) { send(room.call()) }
-            } else {
-                send(room.call())
-                true
-            }
-        } catch (e: Throwable) {
-            onError(e)
+    private fun hold(follow: Boolean, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
+        val ran = if (follow) {
+            away.follow({ gone ->
+                try {
+                    send(if (gone) room.pause() else room.resume())
+                } catch (e: Throwable) { // not an error of [call], which may be another caller's
+                    report(e)
+                }
+            }) { send(room.call()) }
+        } else {
+            send(room.call())
             true
         }
         _canStart.value = room.canStart
@@ -407,14 +401,14 @@ public class NearbyHost<S, M, V>(
     }
 
     private fun send(outs: List<RoomOutput>) {
-        var error: Throwable? = null
         for (out in outs) when (out) {
             is RoomOutput.Send -> if (out.conn == HOST_CONN) {
-                // A view the game cannot read back: the host's screen waits for the next one, the joiners still get theirs.
+                // A view the game cannot read back: the host's screen waits for the next one. The room goes on, so it is no
+                // error of the call that made the view.
                 try {
                     showOnHost(out.msg)
                 } catch (e: Throwable) {
-                    if (error == null) error = e else if (error !== e) error.addSuppressed(e)
+                    report(e)
                 }
             } else {
                 // A joiner that cannot keep up is dropped; it comes back through the reconnect window.
@@ -422,7 +416,6 @@ public class NearbyHost<S, M, V>(
             }
             is RoomOutput.Close -> outboxes.remove(out.conn)?.close()
         }
-        error?.let { throw it }
     }
 
     private fun showOnHost(msg: HostMsg) {

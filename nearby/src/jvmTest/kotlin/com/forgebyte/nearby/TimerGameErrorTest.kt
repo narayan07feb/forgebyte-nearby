@@ -53,6 +53,7 @@ class TimerGameErrorTest {
     private var reporting: () -> Unit = {} // runs in the app's trace sink and in its handler
     private var timerSleeps: suspend (waitMs: Long) -> Unit = {} // runs in the timer, after it read its next wait
     @Volatile private var sleeps = 0 // how often the timer went to sleep
+    @Volatile private var idBug = false // the lobby cannot be made
     @Volatile private var viewBug = false // the host cannot read back its next view
     private var readingView: () -> Unit = {} // runs in the timer, before that view fails
     private var reportsOn: CoroutineDispatcher = Dispatchers.IO
@@ -70,6 +71,8 @@ class TimerGameErrorTest {
     private suspend fun hostWhoseBotThrows(vararg throws: Throwable, handler: Boolean = true, turnMs: Long = 0, thread: CoroutineDispatcher = Dispatchers.Default) {
         val left = ArrayDeque(throws.toList())
         val game = object : FakeGame(cardsEach = 6) {
+            override val gameId get() = if (idBug) error("id bug") else "fake"
+
             override fun apply(state: FakeState, seat: Int, move: FakeMove): Result<FakeState> {
                 if (seat != 0) {
                     tries += t0.elapsedNow().inWholeMilliseconds
@@ -117,7 +120,9 @@ class TimerGameErrorTest {
         fun runAll() { while (true) (held.poll() ?: return).run() }
     }
 
-    /** The report runs beside the timer, so a test waits for it. */
+    /** The report runs beside the timer, so a test waits for both its parts. */
+    private suspend fun untilReported(n: Int) = until { errors.size == n && traced.size == n }
+
     private suspend fun until(what: () -> Boolean) { while (!what()) delay(5) }
 
     /** Only the lower bound: a slow machine makes it longer. The tests with an hour's wait show that the timer does wait. */
@@ -132,7 +137,7 @@ class TimerGameErrorTest {
             hostWhoseBotThrows(bug)
             theGameGoesOn()
             assertASecondBetween(tries.take(2))
-            until { traced.size == 1 }
+            untilReported(1)
             assertEquals(listOf<Throwable>(bug), errors)
             assertEquals(listOf("host: game error: IllegalStateException"), traced) // no message: it may hold a card
         }
@@ -158,7 +163,7 @@ class TimerGameErrorTest {
         withTimeout(20.seconds) {
             hostWhoseBotThrows(CancellationException("the bot gave up"))
             theGameGoesOn()
-            until { errors.size == 1 }
+            untilReported(1)
         }
     }
 
@@ -181,7 +186,7 @@ class TimerGameErrorTest {
             resting.await()
             host.leave()
             while (!host.jobsDoneForTest()) delay(10)
-            until { traced.size == 1 }
+            untilReported(1)
             assertEquals(listOf(1, 1), listOf(tries.size, errors.size))
         }
     }
@@ -196,6 +201,7 @@ class TimerGameErrorTest {
                 hostWhoseBotThrows(IllegalStateException("a"))
                 inHandler.await()
                 theGameGoesOn()
+                untilReported(1) // the trace line does not wait for the handler
             }
         } finally {
             release.countDown()
@@ -210,9 +216,9 @@ class TimerGameErrorTest {
             val first = IllegalStateException("a")
             val second = IllegalArgumentException("b")
             hostWhoseBotThrows(first, second)
-            until { errors.size == 1 }
+            untilReported(1)
             host.kick(99) // changes nothing, but plays what is due first: the second throw
-            until { errors.size == 2 }
+            untilReported(2)
             assertEquals(setOf<Throwable>(first, second), errors.toSet())
             host.kick(99) // and now it goes well: the bot's next move must not wait for the hour
             theGameGoesOn()
@@ -229,7 +235,7 @@ class TimerGameErrorTest {
             waiting.await()
             launch(start = CoroutineStart.UNDISPATCHED) { host.pause { coroutineContext[Job]!!.cancel(); yield() } }.join()
             host.resume() // applies both: the pause meets b, then the call after the resume meets c
-            until { errors.size == 3 }
+            untilReported(3)
         }
     }
 
@@ -238,7 +244,7 @@ class TimerGameErrorTest {
         withTimeout(20.seconds) {
             afterGameError = 1.hours
             hostWhoseBotThrows(*Array(9) { IllegalStateException("a") })
-            until { errors.size == 1 }
+            untilReported(1)
             host.kick(99) // tries it again, and wakes the timer, which must not
             val n = sleeps
             until { sleeps >= n + 2 }
@@ -254,7 +260,7 @@ class TimerGameErrorTest {
     fun givenAnErrorOfAnAnonymousClass_whenABotMoveThrows_thenTheTraceNamesItWithoutItsMessage() = runBlocking<Unit> {
         withTimeout(20.seconds) {
             hostWhoseBotThrows(object : RuntimeException("holds C1Z") {})
-            until { traced.size == 1 }
+            untilReported(1)
             assertTrue("TimerGameErrorTest" in traced.single() && "C1Z" !in traced.single(), "$traced")
         }
     }
@@ -264,7 +270,7 @@ class TimerGameErrorTest {
         withTimeout(20.seconds) {
             botMoves = { botMoves = {}; viewBug = true }
             hostWhoseBotThrows(turnMs = 60_000)
-            until { errors.size == 1 }
+            untilReported(1)
             assertEquals("view bug", errors.single().message)
             host.pause(); host.resume() // with a turn clock, this sends every view again
             theGameGoesOn()
@@ -279,7 +285,8 @@ class TimerGameErrorTest {
             val thread = Dispatchers.Default.limitedParallelism(1)
             readingView = { launch(thread, CoroutineStart.UNDISPATCHED) { host.leave() } }
             hostWhoseBotThrows(thread = thread)
-            until { errors.size == 1 && host.jobsDoneForTest() }
+            untilReported(1)
+            until { host.jobsDoneForTest() }
             assertEquals("view bug", errors.single().message)
         }
     }
@@ -314,18 +321,20 @@ class TimerGameErrorTest {
     }
 
     @Test // whichever call comes next applies a pause, so its error must not cost that call
-    fun givenAViewTheHostCannotReadBack_whenTheHostPauses_thenTheCallDoesNotThrowAndTheErrorIsReported() = runBlocking<Unit> {
+    fun givenAGameThatThrowsInThePauseItself_whenTheHostPauses_thenTheCallDoesNotThrowAndTheErrorIsReported() = runBlocking<Unit> {
         withTimeout(20.seconds) {
-            hostWhoseBotThrows(turnMs = 60_000)
-            theGameGoesOn()
-            val mine = host.seqView.first { it!!.view.turn == 0 }!!
-            viewBug = true // the timer has nothing due now, so the next view is the pause's
+            val parked = CompletableDeferred<Unit>()
+            var park = false
+            timerSleeps = { if (park) { parked.complete(Unit); awaitCancellation() } } // the pause must come from its own caller
+            hostWhoseBotThrows()
+            host.seqView.first { it!!.view.pile.size == 2 }
+            park = true
+            host.kick(99) // wakes the timer
+            parked.await()
+            idBug = true
             host.pause()
-            host.resume()
-            until { errors.size == 1 }
-            assertEquals("view bug", errors.single().message)
-            host.move(FakeMove(mine.view.hand.first()))
-            host.seqView.first { it!!.view.pile.size >= 5 }
+            untilReported(1)
+            assertEquals("id bug", errors.single().message)
         }
     }
 
@@ -333,10 +342,12 @@ class TimerGameErrorTest {
     fun givenASinkAndAHandlerThatThrow_whenABotMoveThrows_thenBothAreCalledAndTheTimerGoesOn() = runBlocking<Unit> {
         withTimeout(20.seconds) {
             reporting = { error("the app's own bug") }
+            NearbyTrace.sink = { reporting() }
+            trace("a line from the room itself") // must not throw here
             val bug = IllegalStateException("a")
             hostWhoseBotThrows(bug)
             theGameGoesOn()
-            until { traced.size == 1 }
+            untilReported(1)
             assertEquals(listOf<Throwable>(bug), errors) // and not the sink's own error
         }
     }
@@ -396,7 +407,7 @@ class TimerGameErrorTest {
             host.startGame(seed = 3)
             val mine = host.seqView.value!!
             bug = true
-            assertFailsWith<IllegalStateException> { host.move(FakeMove(mine.view.hand.first()), mine.seq) }
+            host.move(FakeMove(mine.view.hand.first()), mine.seq) // the move stands, so the caller gets no error
             joiner.view.first { it?.pile?.size == 1 }
             bug = false
             joiner.seqView.value!!.let { joiner.move(FakeMove(it.view.hand.first()), it.seq) }
