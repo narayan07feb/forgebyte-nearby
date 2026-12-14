@@ -128,7 +128,8 @@ public class NearbyHost<S, M, V>(
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
         jobs += scope.launch {
             while (isActive) {
-                val wait = lock.withLock { room.nextWakeAt?.minus(now()) } ?: 1_000
+                // While the clock is frozen nothing comes due; the pause, when it lands, plays what was due at the stop.
+                val wait = lock.withLock { room.nextWakeAt?.takeUnless { away.frozen }?.minus(now()) } ?: 1_000
                 withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() }
                 act { tick() }
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
@@ -213,8 +214,10 @@ public class NearbyHost<S, M, V>(
      * is called, before it waits for the room lock, so call it in the lifecycle callback itself, for example
      * `scope.launch(start = CoroutineStart.UNDISPATCHED) { host.pause() }`: a turn, a held seat or a join request that
      * runs out after that is not played meanwhile. Work that ran out before it is played when the pause takes the lock.
-     * Of a quick pause and resume, the last call wins; if a resume and a new pause both wait for a busy room lock, the
-     * time between them, when nothing could run, is not counted either.
+     * Of a quick pause and resume, the last call wins, and the room still sees the pause: views and reconnect windows
+     * are renewed. Once called, the pause or resume is applied to the room even if the caller is cancelled. If the room
+     * was already paused and the app comes back and goes again while the room lock stays busy, that short time in front
+     * is not counted.
      */
     public suspend fun pause() {
         pause { }
@@ -222,13 +225,23 @@ public class NearbyHost<S, M, V>(
 
     internal suspend fun pause(beforeLock: suspend () -> Unit) {
         away.freeze()
-        act(beforeLock) { if (away.frozen) pause() else resume() }
+        withContext(NonCancellable) { act(beforeLock) { follow() } }
     }
 
     /** Call when the host's app is back in front; see [pause]. */
     public suspend fun resume() {
         away.thaw()
-        act { if (away.frozen) pause() else resume() }
+        withContext(NonCancellable) { act { follow() } }
+    }
+
+    private var seenFreezes = 0 // under the lock: the freezes of the clock the room has paused for
+
+    /** Brings the room to the clock: a pause it has not seen yet first (one already thawed too), then the current state. */
+    private fun Room<S, M, V>.follow(): List<RoomOutput> {
+        val freezes = away.freezes
+        val out = if (freezes != seenFreezes && !isPaused) pause() else emptyList()
+        seenFreezes = freezes
+        return out + if (away.frozen) pause() else resume()
     }
 
     /** Ends the room for everyone, then stops the server. */

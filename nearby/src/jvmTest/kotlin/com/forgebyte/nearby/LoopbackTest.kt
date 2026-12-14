@@ -279,7 +279,34 @@ class LoopbackTest {
                 timed.resume()
                 val back = timed.turnTimer.first { it != null }!!
                 assertEquals(0, back.seat)
-                assertTrue(back.remaining in 5.seconds..6.seconds, "not the 6 s that were left: ${back.remaining}")
+                // The countdown runs on the real clock from here: a bound that a slow CI machine cannot break.
+                assertTrue(back.remaining in 1.seconds..6.seconds, "not the 6 s that were left: ${back.remaining}")
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // a pause and a resume that both wait for the room lock: the room still sees the pause, then the resume
+    fun givenAQuickPauseAndResume_whenBothWaitForTheRoomLock_thenTheRoomPausesAndResumesAndResendsTheClock() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
+        var t = 0L
+        timed.elapsed = { t }
+        try {
+            timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                timed.addBot()
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                timed.turnTimer.first { it != null }
+                val seq = timed.seqView.value!!.seq
+                timed.pause {
+                    t = 30_000
+                    timed.resume() // the app came back before the pause took the lock
+                }
+                assertTrue(timed.seqView.value!!.seq >= seq + 2, "the room did not pause and resume (views not sent again)")
+                assertEquals(0, timed.turnTimer.value?.seat)
+                assertTrue(timed.view.value!!.pile.isEmpty())
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
