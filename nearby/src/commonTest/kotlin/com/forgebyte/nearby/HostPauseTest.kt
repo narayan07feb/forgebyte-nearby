@@ -312,6 +312,7 @@ class HostPauseTest {
         val stop = paused.viewMsgs("a").single()
         assertNull(stop.turn, "the joiner's countdown kept running while the host was away")
         assertNull(paused.viewMsgs(HOST_CONN).single().turn)
+        h.now = 20_000 // a second pause must keep the first one's start
         assertTrue(h.room.pause().viewMsgs("a").isEmpty(), "a second pause sent the view again")
         h.now = 50_000
         val resumed = h.room.resume()

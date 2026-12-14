@@ -498,10 +498,14 @@ public class Room<S, M, V>(
      * everyone's view.
      */
     private fun advance(mover: Int? = null) {
-        if (config.botDelayMs == 0L) runBots()
-        schedule(restartClockFor = mover)
+        // The turn may leave the clock's seat and come back within these moves: that is a new turn, with a new clock.
+        var turnLeft = turnAway()
+        if (config.botDelayMs == 0L) runBots { if (turnAway()) turnLeft = true }
+        schedule(restartClockFor = mover, turnMoved = turnLeft)
         changed()
     }
+
+    private fun turnAway() = state?.let { game.currentSeat(it, seats.size) } != turnSeat
 
     private fun botSeats() = seats.indices.filter { seats[it].kind == SeatKind.BOT }.toSet()
 
@@ -511,7 +515,7 @@ public class Room<S, M, V>(
      * the human whose turn it is keeps their deadline until the turn moves to another seat or they move themselves,
      * so an off-turn bot move (a catch) does not eat or reset their time.
      */
-    private fun schedule(restartClockFor: Int? = null) {
+    private fun schedule(restartClockFor: Int? = null, turnMoved: Boolean = false) {
         plan = null
         botAt = null
         val s = state
@@ -532,7 +536,7 @@ public class Room<S, M, V>(
                 turnDeadline = null
             }
             // Not on a null deadline alone: a clock stopped for want of a move stays stopped until the turn moves on.
-            human != turnSeat || restartClockFor == human -> {
+            human != turnSeat || turnMoved || restartClockFor == human -> {
                 turnSeat = human
                 turnDeadline = roomNow() + config.turnTimeoutMs
             }
@@ -573,7 +577,7 @@ public class Room<S, M, V>(
     }
 
     /** No delay: bots play until none wants to, at most [MAX_BOT_STEPS] moves; hitting the cap stops, never throws. */
-    private fun runBots() {
+    private fun runBots(afterEach: () -> Unit) {
         repeat(MAX_BOT_STEPS) {
             val s = state ?: return
             if (game.isOver(s)) return
@@ -581,6 +585,7 @@ public class Room<S, M, V>(
             val next = game.nextBotMove(s, bots, seats.size)?.takeIf { it.seat in bots } ?: return
             state = game.apply(s, next.seat, next.move).getOrNull()
                 ?: return trace("room: bot move for seat ${next.seat} was refused by the game; bots stop")
+            afterEach()
         }
         trace("room: bots made $MAX_BOT_STEPS moves in a row; stopped (a game bug or an endless bot loop)")
     }
@@ -598,7 +603,8 @@ public class Room<S, M, V>(
     private fun sendView(seat: Int) {
         val conn = seats[seat].conn ?: return
         val view = NearbyProtocol.json.encodeToJsonElement(game.viewSerializer, game.viewFor(state ?: return, seat))
-        val turn = turnDeadline?.takeUnless { isPaused }?.let { TurnInfo(turnSeat!!, (it - clock()).coerceAtLeast(0)) }
+        // None while paused, and none for a clock already run out (the next room call plays for that seat).
+        val turn = turnDeadline?.takeUnless { isPaused }?.let { it - clock() }?.takeIf { it > 0 }?.let { TurnInfo(turnSeat!!, it) }
         out += RoomOutput.Send(conn, HostMsg.View(seq, view, turn))
     }
 

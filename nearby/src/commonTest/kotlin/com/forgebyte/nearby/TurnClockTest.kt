@@ -183,6 +183,32 @@ class TurnClockTest {
         val obj = json.parseToJsonElement(text) as kotlinx.serialization.json.JsonObject
         assertEquals(OldView(4, JsonPrimitive(7)), json.decodeFromJsonElement(OldView.serializer(), kotlinx.serialization.json.JsonObject(obj - "t")))
     }
+
+    @Test // a stopped clock: when the turn leaves that seat and comes back within instant bot moves, it is a new turn
+    fun givenStoppedClock_whenTheTurnGoesToABotAndStraightBack_thenTheSeatGetsANewClock() {
+        val inner = FakeGame()
+        // "give": any seat hands the turn to the bot (seat 2) off turn; the bot gives it back to seat 1 at once.
+        val game = object : NearbyGame<FakeState, FakeMove, FakeView> by inner {
+            override fun apply(state: FakeState, seat: Int, move: FakeMove) = when (move.card) {
+                "give" -> Result.success(state.copy(turn = 2))
+                "back" -> Result.success(state.copy(turn = 1))
+                else -> inner.apply(state, seat, move)
+            }
+            override fun botMove(state: FakeState, seat: Int) = if (seat == 2 && state.turn == 2) FakeMove("back") else null
+            override fun currentSeat(state: FakeState, seatCount: Int) = state.turn
+        }
+        val h = Harness(game, Harness.config(turnTimeoutMs = 1_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot(); h.room.start(seed = 3)
+        h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) // seat 1's turn, clock to 1 000
+        h.now = 1_000
+        h.room.tick() // no move for seat 1: its clock stops
+        assertNull(h.room.nextWakeAt)
+        h.now = 1_500
+        val out = h.room.hostMove(FakeMove("give")) // to the bot and straight back to seat 1
+        assertEquals(1, h.room.state!!.turn)
+        assertEquals(2_500L, h.room.nextWakeAt, "the new turn got no clock")
+        assertEquals(TurnInfo(seat = 1, endsInMs = 1_000), out.turn("a"))
+    }
 }
 
 private fun Harness<FakeState, FakeMove, FakeView>.hostMove(card: String) = room.hostMove(FakeMove(card))
