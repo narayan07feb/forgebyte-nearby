@@ -15,12 +15,16 @@ class GameErrorTest {
     private class Fragile : FakeGame(cardsEach = 4) {
         private var left = 0
         var thrown = 0
+        var keepsTurn = false // a move leaves the turn where it is, as a draw does in many games
 
         fun arm(throwAt: Int) { left = throwAt }
 
         private fun call(name: String) {
             if (left > 0 && --left == 0) { thrown++; error(name) }
         }
+
+        override fun apply(state: FakeState, seat: Int, move: FakeMove) =
+            super.apply(state, seat, move).map { if (keepsTurn) it.copy(turn = state.turn) else it }
 
         override fun viewFor(state: FakeState, seat: Int) = super.viewFor(state, seat).also { call("viewFor") }
         override fun isOver(state: FakeState) = super.isOver(state).also { call("isOver") }
@@ -109,5 +113,39 @@ class GameErrorTest {
         h.room.tick()
         assertEquals(2, h.room.state!!.pile.size)
         assertEquals(61_000L, h.room.nextWakeAt, "bot 2 gets its full delay")
+    }
+
+    /** Host and joiner "a" only, with a 10 s turn clock; the host is next. */
+    private fun two(game: Fragile): Harness<FakeState, FakeMove, FakeView> {
+        val h = Harness(game, Harness.config(turnTimeoutMs = 10_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true))
+        h.room.start(seed = 3)
+        return h
+    }
+
+    @Test
+    fun givenATurnThatRanOutAndKeepsTheTurn_whenTheUpdateThrows_thenTheNextTickDoesNotPlayThatSeatAgain() {
+        val game = Fragile().apply { keepsTurn = true }
+        val h = two(game)
+        h.now = 10_000
+        game.arm(1)
+        assertFailsWith<IllegalStateException> { h.room.tick() }
+        h.now = 11_000
+        h.room.tick()
+        assertEquals(1, h.room.state!!.pile.size)
+        assertEquals(21_000L, h.room.nextWakeAt, "the host's next move gets its full time")
+    }
+
+    @Test
+    fun givenAMoveWhoseUpdateThrew_whenTheNextPlayerMovesBeforeTheTick_thenTheFirstPlayerGetsAFullNewTurn() {
+        val game = Fragile()
+        val h = two(game)
+        h.now = 4_000
+        game.arm(1)
+        assertFailsWith<IllegalStateException> { h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) }
+        h.now = 5_000
+        h.aPlays()
+        assertEquals(0, h.room.state!!.turn)
+        assertEquals(15_000L, h.room.nextWakeAt)
     }
 }
