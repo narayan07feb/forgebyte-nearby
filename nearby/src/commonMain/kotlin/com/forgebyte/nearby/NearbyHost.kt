@@ -319,7 +319,7 @@ public class NearbyHost<S, M, V>(
     /** [act], with [beforeLock] (a test hook) as the last step before it waits for the room lock. */
     private suspend fun act(beforeLock: suspend () -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>) {
         beforeLock()
-        act(call)
+        act(call = call)
     }
 
     /**
