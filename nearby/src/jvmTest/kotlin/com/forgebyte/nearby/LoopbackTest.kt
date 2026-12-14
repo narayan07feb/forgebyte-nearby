@@ -254,23 +254,32 @@ class LoopbackTest {
         }
     }
 
-    @Test // the pause starts at the call: a turn that runs out while the call waits for the room lock is not played
-    fun givenTurnClock_whenThePauseCallWaitsPastTheDeadline_thenNoMoveIsPlayedAndTheClockComesBack() = runBlocking<Unit> {
-        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 1_000), scope)
+    @Test // the room clock stops at the pause call: a room call that takes the lock first, past the deadline, plays nothing
+    fun givenTurnClock_whenAnotherRoomCallRunsPastTheDeadlineBeforeThePauseLands_thenNoMoveAndTheTimeLeftComesBack() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
+        var t = 0L // the host's real time, moved by hand: no test step races the wall clock
+        timed.elapsed = { t }
         try {
             timed.open(bindHost = LOOPBACK)
             withTimeout(20.seconds) {
                 timed.addBot()
                 timed.canStart.first { it }
-                timed.startGame(seed = 3) // seat 0, the host, moves first
+                timed.startGame(seed = 3) // seat 0, the host, moves first; its clock ends at room time 10 000
                 timed.turnTimer.first { it != null }
-                timed.pause { kotlinx.coroutines.delay(1_500) } // meanwhile the ticker takes the lock past the deadline
+                t = 4_000
+                val seq = timed.seqView.value!!.seq
+                timed.pause {
+                    t = 60_000
+                    timed.declineRequest(999, "none") // a room call that takes the lock before the pause does
+                    assertEquals(seq, timed.seqView.value!!.seq, "a room call after the app stopped played the turn")
+                }
                 assertTrue(timed.view.value!!.pile.isEmpty(), "the host's turn was played after the app stopped")
                 assertEquals(null, timed.turnTimer.value)
+                t = 90_000
                 timed.resume()
                 val back = timed.turnTimer.first { it != null }!!
                 assertEquals(0, back.seat)
-                assertTrue(back.remaining < 1.seconds, "more than the time left: ${back.remaining}")
+                assertTrue(back.remaining in 5.seconds..6.seconds, "not the 6 s that were left: ${back.remaining}")
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")

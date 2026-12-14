@@ -46,15 +46,15 @@ public class NearbyHost<S, M, V>(
     private val scope: CoroutineScope,
 ) {
     private val started = TimeSource.Monotonic.markNow()
+    /** The host's real time since it was made; tests set their own. */
+    internal var elapsed: () -> Long = { started.elapsedNow().inWholeMilliseconds }
+    private val away = AwayClock { elapsed() }
     private val checkCodes = mutableMapOf<String, String>() // read by the room under the lock
     private val room = Room(game, config, clock = ::now, checkCodeOf = { checkCodes[it] ?: "" })
     private val lock = Mutex()
     private val outboxes = mutableMapOf<String, Channel<String>>()
     private var hostKey: HostKey? = null
     @Volatile private var hostSeq = 0 // seq of the host's own latest view, the default for move()
-    // When the app last said it went away (null: in front). Set before a pause or resume waits for the room lock and
-    // applied under the lock before any other room work, so nothing due after the app stopped is played meanwhile.
-    @Volatile private var awaySince: Long? = null
     internal val fingerprint: String? get() = hostKey?.fingerprint
     private val writers = mutableSetOf<Job>()
     private var nextConn = 0
@@ -209,25 +209,26 @@ public class NearbyHost<S, M, V>(
 
     /**
      * Call when the host's app goes to the background or its screen turns off: joiners who lose their link meanwhile keep
-     * their seats (no bot), and [resume] gives each of them a fresh reconnect window. The pause starts when this is
-     * called, before it waits for the room lock: call it in the lifecycle callback itself (for example with
-     * `CoroutineStart.UNDISPATCHED`), not later on another thread. A turn, a held seat or a join request that runs
-     * out after that is not played meanwhile; one that ran out before it and was not played yet is played at the
-     * [resume]. Of a quick pause and resume, the last call wins.
+     * their seats (no bot), and [resume] gives each of them a fresh reconnect window. The room's clock stops when this
+     * is called, before it waits for the room lock, so call it in the lifecycle callback itself, for example
+     * `scope.launch(start = CoroutineStart.UNDISPATCHED) { host.pause() }`: a turn, a held seat or a join request that
+     * runs out after that is not played meanwhile. Work that ran out before it is played when the pause takes the lock.
+     * Of a quick pause and resume, the last call wins; if a resume and a new pause both wait for a busy room lock, the
+     * time between them, when nothing could run, is not counted either.
      */
     public suspend fun pause() {
         pause { }
     }
 
     internal suspend fun pause(beforeLock: suspend () -> Unit) {
-        if (awaySince == null) awaySince = now()
-        act(beforeLock) { emptyList() }
+        away.freeze()
+        act(beforeLock) { if (away.frozen) pause() else resume() }
     }
 
     /** Call when the host's app is back in front; see [pause]. */
     public suspend fun resume() {
-        awaySince = null
-        act { emptyList() }
+        away.thaw()
+        act { if (away.frozen) pause() else resume() }
     }
 
     /** Ends the room for everyone, then stops the server. */
@@ -312,7 +313,9 @@ public class NearbyHost<S, M, V>(
         }
     }
 
-    private fun now() = started.elapsedNow().inWholeMilliseconds
+
+    /** Room time: it stands still while the host's app is away ([pause]). */
+    private fun now() = away.now()
 
     /** [act], with [beforeLock] (a test hook) as the last step before it waits for the room lock. */
     private suspend fun act(beforeLock: suspend () -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>) {
@@ -321,7 +324,7 @@ public class NearbyHost<S, M, V>(
     }
 
     private suspend fun act(call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
-        for (out in room.follow(awaySince) + room.call()) when (out) {
+        for (out in room.call()) when (out) {
             is RoomOutput.Send -> if (out.conn == HOST_CONN) {
                 showOnHost(out.msg)
             } else {

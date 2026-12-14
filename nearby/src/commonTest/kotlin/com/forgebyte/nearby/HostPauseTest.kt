@@ -345,33 +345,6 @@ class HostPauseTest {
         assertTrue(late.viewMsgs("a").isNotEmpty(), "no current view with the late answer")
     }
 
-    @Test // PR-24: a pause that started when the app stopped (before this call): a turn due after that is not played
-    fun givenTurnDueAfterTheAppStopped_whenThePauseFromThatTimeLands_thenNoAutoMoveAndTheRestComesBackAtResume() {
-        val h = timedWithA() // seat 0's clock ends at 10 000
-        val before = h.room.state
-        h.now = 10_500 // the call lands late, after the deadline
-        val out = h.room.pause(at = 9_000)
-        assertEquals(before, h.room.state, "the turn that ran out after the app stopped was played")
-        assertNull(out.viewMsgs("a").single().turn)
-        h.now = 20_000
-        assertEquals(TurnInfo(seat = 0, endsInMs = 1_000), h.room.resume().viewMsgs("a").single().turn)
-        assertEquals(21_000L, h.room.nextWakeAt)
-    }
-
-    @Test // PR-25: follow() brings the room to what the app last said, once
-    fun givenAppAwayThenBack_whenFollowed_thenPausedFromThatTimeOnceThenResumed() {
-        val h = timedWithA()
-        h.now = 5_000
-        h.room.follow(awaySince = 4_000)
-        assertTrue(h.room.isPaused)
-        assertTrue(h.room.follow(awaySince = 4_000).isEmpty(), "a second follow paused again")
-        h.now = 7_000
-        h.room.follow(awaySince = null)
-        assertFalse(h.room.isPaused)
-        assertEquals(13_000L, h.room.nextWakeAt, "the pause did not start at the app's stop (6 s left at 4 000)")
-        assertTrue(h.room.follow(awaySince = null).isEmpty())
-    }
-
     @Test // PR-23: a clock that stops because the game has no move to play for the seat is dropped on every screen
     fun givenTurnClock_whenTheDueMoveIsNotPlayable_thenEveryViewDropsTheClock() {
         val noBot = object : FakeGame() {
