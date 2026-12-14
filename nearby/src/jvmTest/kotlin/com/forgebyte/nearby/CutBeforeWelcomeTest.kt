@@ -79,16 +79,23 @@ class CutBeforeWelcomeTest {
         private val keptOpen = java.util.Collections.synchronizedSet(mutableSetOf<Socket>())
 
         /**
+         * Nothing from the joiner goes to a host socket kept open after the cut. Socket.close() first ends the stream and
+         * then stops the reader: in between, the joiner's WebSocket Close can still arrive, and the host would see a clean end.
+         */
+        @Volatile private var joinerCut = false
+
+        /**
          * Needs [halfOpen]. Cuts the first connection on the joiner's side only. The host's socket stays open, as when
          * Wi-Fi drops and the host has not noticed yet, so the joiner's retry arrives while the host still holds the
          * old connection.
          */
         fun cutFirstJoinerSide() = synchronized(firstSockets) {
             check(halfOpen && firstSockets[1] in keptOpen) { "make the relay with halfOpen = true" }
-            runCatching { firstSockets[0].close() }
+            close(firstSockets[0])
         }
 
         private fun close(socket: Socket) {
+            if (keptOpen.isNotEmpty() && socket === firstSockets[0]) joinerCut = true
             if (socket !in keptOpen) runCatching { socket.close() }
         }
 
@@ -133,7 +140,7 @@ class CutBeforeWelcomeTest {
             runCatching {
                 while (true) {
                     val n = from.read(buf)
-                    if (n < 0) break
+                    if (n < 0 || joinerCut && to in keptOpen) break
                     to.getOutputStream().write(buf, 0, n)
                 }
             }
