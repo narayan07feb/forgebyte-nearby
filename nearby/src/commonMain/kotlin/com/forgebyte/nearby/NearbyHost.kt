@@ -11,11 +11,14 @@ import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -34,12 +37,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.concurrent.Volatile
+import kotlin.reflect.KClass
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
  * The host phone: runs a [Room] behind a Ktor WebSocket server and plays seat 0 itself. Joiners connect with
  * [NearbyClient]. Every room call runs under one lock, so the room sees one event at a time.
+ *
+ * An error your game throws while the host's timer plays a bot's move or a turn that ran out does not end the room: the
+ * timer tries again a second later. The [CoroutineExceptionHandler] of [scope] gets that error, once per class of error
+ * in a room. Give [scope] one: without it only [NearbyTrace] shows the error.
  */
 public class NearbyHost<S, M, V>(
     private val game: NearbyGame<S, M, V>,
@@ -68,6 +76,7 @@ public class NearbyHost<S, M, V>(
     internal var beforeHostLeave: () -> Unit = {} // tests throw here, after the room closed
     internal var beforeTimerSleep: suspend (waitMs: Long) -> Unit = {} // tests read the timer's next wait, or record a pause after it was chosen
     internal var afterTimerTick: suspend (woken: Boolean) -> Unit = {} // tests record a pause here, where its wake signal is taken next
+    private val reported = mutableSetOf<KClass<*>>() // only the timer uses it
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
     @Volatile internal var beforeAnswerLock: suspend () -> Unit = {} // tests park an answer here: the last step before the room lock
@@ -136,12 +145,29 @@ public class NearbyHost<S, M, V>(
                 val wait = lock.withLock { if (away.waiting > 0) 0L else room.nextWakeAt?.let(away::until) } ?: 1_000
                 beforeTimerSleep(wait)
                 val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
-                act { tick() }
+                try {
+                    act { tick() }
+                } catch (e: Throwable) {
+                    ensureActive() // a cancelled timer ends; a cancellation the game threw itself is an error like any other
+                    report(e)
+                    delay(AFTER_GAME_ERROR) // the same work is still due: without this the timer would spin on it
+                    continue
+                }
                 afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
             }
         }
         return server.engine.resolvedConnectors().first().port
+    }
+
+    /**
+     * The game threw in the timer: the app's handler gets the error, once per kind in this room, as a bug that repeats
+     * every second would fill the app's crash reports. The trace has no message: it may hold a card or a name.
+     */
+    private fun report(e: Throwable) {
+        if (!reported.add(e::class)) return
+        trace("host: game error in the timer: ${e::class.simpleName}")
+        scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e)
     }
 
     /** What a joiner types or scans when discovery does not work on this network. Call after [open]. */
@@ -382,6 +408,7 @@ public class NearbyHost<S, M, V>(
         val PING = 5.seconds
         val HELLO_TIMEOUT = 10.seconds
         val FLUSH = 1.seconds
+        val AFTER_GAME_ERROR = 1.seconds
         const val MAX_FRAME = 64L * 1024
         const val OUTBOX = 64
     }
