@@ -130,7 +130,7 @@ public class NearbyHost<S, M, V>(
         jobs += scope.launch {
             while (isActive) {
                 // Only how long to sleep: the tick itself takes its time in act(), after any pause or resume that waits.
-                val wait = lock.withLock { room.nextWakeAt?.let(away::until) } ?: 1_000
+                val wait = lock.withLock { if (away.waiting > 0) 0L else room.nextWakeAt?.let(away::until) } ?: 1_000 // a change that waits goes now: its wake signal may have been taken by the last tick
                 withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() }
                 act { tick() }
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock

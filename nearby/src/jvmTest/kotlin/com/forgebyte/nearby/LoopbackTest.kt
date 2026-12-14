@@ -19,6 +19,7 @@ import kotlin.coroutines.coroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -354,6 +355,34 @@ class LoopbackTest {
             assertEquals(null, timed.turnTimer.value, "the pause of the cancelled caller did not reach the room")
         } finally {
             timed.leave()
+        }
+    }
+
+    @Test // an opened host: a pause whose caller is cancelled before the room lock reaches the room at once by the timer, no other call
+    fun givenAnOpenedHost_whenAPauseCallerIsCancelledBeforeTheRoomLock_thenTheTimerAppliesThePauseAtOnce() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
+        val t = AtomicLong()
+        timed.elapsed = { t.get() }
+        try {
+            timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                timed.addBot()
+                timed.canStart.first { it }
+                timed.startGame(seed = 3) // the host's turn ends at 10 000
+                timed.turnTimer.first { it != null }
+                t.set(4_000)
+                kotlinx.coroutines.delay(100) // the timer has taken the start's wake and now sleeps up to a second
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    timed.pause {
+                        coroutineContext[Job]!!.cancel()
+                        yield() // throws: this caller never takes the room lock
+                    }
+                }.join()
+                assertNotNull(withTimeoutOrNull(300) { timed.turnTimer.first { it == null } }, "the timer did not apply the pause at once")
+                assertTrue(timed.view.value!!.pile.isEmpty())
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
         }
     }
 
