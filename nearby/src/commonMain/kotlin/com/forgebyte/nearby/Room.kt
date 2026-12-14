@@ -500,12 +500,13 @@ public class Room<S, M, V>(
     private fun advance(mover: Int? = null) {
         // The turn may leave the clock's seat and come back within these moves: that is a new turn, with a new clock.
         var turnLeft = turnAway()
-        if (config.botDelayMs == 0L) runBots { if (turnAway()) turnLeft = true }
+        if (config.botDelayMs == 0L) runBots { if (!turnLeft) turnLeft = turnAway() }
         schedule(restartClockFor = mover, turnMoved = turnLeft)
         changed()
     }
 
-    private fun turnAway() = state?.let { game.currentSeat(it, seats.size) } != turnSeat
+    /** Only with a clock to keep, and never asks a finished game whose turn it is. */
+    private fun turnAway() = turnSeat != null && state?.takeUnless(game::isOver)?.let { game.currentSeat(it, seats.size) } != turnSeat
 
     private fun botSeats() = seats.indices.filter { seats[it].kind == SeatKind.BOT }.toSet()
 

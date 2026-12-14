@@ -187,15 +187,21 @@ class TurnClockTest {
     @Test // a stopped clock: when the turn leaves that seat and comes back within instant bot moves, it is a new turn
     fun givenStoppedClock_whenTheTurnGoesToABotAndStraightBack_thenTheSeatGetsANewClock() {
         val inner = FakeGame()
-        // "give": any seat hands the turn to the bot (seat 2) off turn; the bot gives it back to seat 1 at once.
+        // "poke" (the host, off turn) keeps seat 1's turn; then the bot (seat 2) at once takes the turn and gives it back.
         val game = object : NearbyGame<FakeState, FakeMove, FakeView> by inner {
             override fun apply(state: FakeState, seat: Int, move: FakeMove) = when (move.card) {
-                "give" -> Result.success(state.copy(turn = 2))
-                "back" -> Result.success(state.copy(turn = 1))
+                "poke" -> Result.success(state.copy(pile = state.pile + "poke"))
+                "take" -> Result.success(state.copy(pile = state.pile + "take", turn = 2))
+                "back" -> Result.success(state.copy(pile = state.pile + "back", turn = 1))
                 else -> inner.apply(state, seat, move)
             }
-            override fun botMove(state: FakeState, seat: Int) = if (seat == 2 && state.turn == 2) FakeMove("back") else null
+            override fun botMove(state: FakeState, seat: Int): FakeMove? = null // no move for a human whose time runs out
             override fun currentSeat(state: FakeState, seatCount: Int) = state.turn
+            override fun nextBotMove(state: FakeState, botSeats: Set<Int>, seatCount: Int) = when {
+                state.pile.lastOrNull() == "poke" -> BotMove(2, FakeMove("take"))
+                state.turn == 2 -> BotMove(2, FakeMove("back"))
+                else -> null
+            }
         }
         val h = Harness(game, Harness.config(turnTimeoutMs = 1_000))
         h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot(); h.room.start(seed = 3)
@@ -204,7 +210,8 @@ class TurnClockTest {
         h.room.tick() // no move for seat 1: its clock stops
         assertNull(h.room.nextWakeAt)
         h.now = 1_500
-        val out = h.room.hostMove(FakeMove("give")) // to the bot and straight back to seat 1
+        val out = h.room.hostMove(FakeMove("poke")) // seat 1 keeps the turn; the bot takes it and gives it back
+        assertEquals(listOf("poke", "take", "back"), h.room.state!!.pile.takeLast(3))
         assertEquals(1, h.room.state!!.turn)
         assertEquals(2_500L, h.room.nextWakeAt, "the new turn got no clock")
         assertEquals(TurnInfo(seat = 1, endsInMs = 1_000), out.turn("a"))
