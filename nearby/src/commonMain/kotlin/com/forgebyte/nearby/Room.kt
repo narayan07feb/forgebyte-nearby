@@ -206,6 +206,23 @@ public class Room<S, M, V>(
     }
 
     /**
+     * A pause that started at [at] (when the host's app stopped), set before the due work every room call does first:
+     * nothing due after [at] is played. Work due before [at] and not yet played waits for the [resume].
+     */
+    internal fun pause(at: Long): List<RoomOutput> {
+        val starts = phase != Phase.CLOSED && !isPaused
+        if (starts) pausedAt = minOf(at, clock())
+        return step { if (starts) { resendTurnClock(); broadcastLobby() } }
+    }
+
+    /** Brings the pause to what the host's app last said: away since [awaySince], or in front when null. */
+    internal fun follow(awaySince: Long?): List<RoomOutput> = when {
+        awaySince != null && !isPaused -> pause(awaySince)
+        awaySince == null && isPaused -> resume()
+        else -> emptyList()
+    }
+
+    /**
      * The host is back: the turn deadline, a planned bot move and each join request keep the time they had left, and
      * every away seat gets a fresh full reconnect window from now. While a turn clock runs, every seat gets its view
      * again with the time left; a clock already run out gets no countdown, and the next room call plays it. Without a

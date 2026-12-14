@@ -254,6 +254,29 @@ class LoopbackTest {
         }
     }
 
+    @Test // the pause starts at the call: a turn that runs out while the call waits for the room lock is not played
+    fun givenTurnClock_whenThePauseCallWaitsPastTheDeadline_thenNoMoveIsPlayedAndTheClockComesBack() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 1_000), scope)
+        try {
+            timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                timed.addBot()
+                timed.canStart.first { it }
+                timed.startGame(seed = 3) // seat 0, the host, moves first
+                timed.turnTimer.first { it != null }
+                timed.pause { kotlinx.coroutines.delay(1_500) } // meanwhile the ticker takes the lock past the deadline
+                assertTrue(timed.view.value!!.pile.isEmpty(), "the host's turn was played after the app stopped")
+                assertEquals(null, timed.turnTimer.value)
+                timed.resume()
+                val back = timed.turnTimer.first { it != null }!!
+                assertEquals(0, back.seat)
+                assertTrue(back.remaining < 1.seconds, "more than the time left: ${back.remaining}")
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
     @Test // a dropped link may miss a pause: the joiner shows no countdown until the host's view after the reconnect
     fun givenTurnTimer_whenJoinerLinkDropsAndComesBack_thenNoCountdownWhileDownThenTheHostsClockAgain() = runBlocking<Unit> {
         val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 60_000), scope)

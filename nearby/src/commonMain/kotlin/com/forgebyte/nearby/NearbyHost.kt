@@ -52,6 +52,9 @@ public class NearbyHost<S, M, V>(
     private val outboxes = mutableMapOf<String, Channel<String>>()
     private var hostKey: HostKey? = null
     @Volatile private var hostSeq = 0 // seq of the host's own latest view, the default for move()
+    // When the app last said it went away (null: in front). Set before a pause or resume waits for the room lock and
+    // applied under the lock before any other room work, so nothing due after the app stopped is played meanwhile.
+    @Volatile private var awaySince: Long? = null
     internal val fingerprint: String? get() = hostKey?.fingerprint
     private val writers = mutableSetOf<Job>()
     private var nextConn = 0
@@ -206,12 +209,26 @@ public class NearbyHost<S, M, V>(
 
     /**
      * Call when the host's app goes to the background or its screen turns off: joiners who lose their link meanwhile keep
-     * their seats (no bot), and [resume] gives each of them a fresh reconnect window.
+     * their seats (no bot), and [resume] gives each of them a fresh reconnect window. The pause starts when this is
+     * called, before it waits for the room lock: call it in the lifecycle callback itself (for example with
+     * `CoroutineStart.UNDISPATCHED`), not later on another thread. A turn, a held seat or a join request that runs
+     * out after that is not played meanwhile; one that ran out before it and was not played yet is played at the
+     * [resume]. Of a quick pause and resume, the last call wins.
      */
-    public suspend fun pause(): Unit = act { pause() }
+    public suspend fun pause() {
+        pause { }
+    }
+
+    internal suspend fun pause(beforeLock: suspend () -> Unit) {
+        if (awaySince == null) awaySince = now()
+        act(beforeLock) { emptyList() }
+    }
 
     /** Call when the host's app is back in front; see [pause]. */
-    public suspend fun resume(): Unit = act { resume() }
+    public suspend fun resume() {
+        awaySince = null
+        act { emptyList() }
+    }
 
     /** Ends the room for everyone, then stops the server. */
     public suspend fun leave() {
@@ -304,7 +321,7 @@ public class NearbyHost<S, M, V>(
     }
 
     private suspend fun act(call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
-        for (out in room.call()) when (out) {
+        for (out in room.follow(awaySince) + room.call()) when (out) {
             is RoomOutput.Send -> if (out.conn == HOST_CONN) {
                 showOnHost(out.msg)
             } else {
