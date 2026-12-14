@@ -267,11 +267,15 @@ class LoopbackTest {
                 timed.canStart.first { it }
                 timed.startGame(seed = 3)
                 c.turnTimer.first { it != null }
+                // Unconfined: each value is recorded on the thread that sets it, so a slow test thread cannot miss the null.
+                val seen = java.util.Collections.synchronizedList(mutableListOf<TurnTimer?>())
+                val rec = launch(Dispatchers.Unconfined) { c.turnTimer.collect { seen += it } }
                 c.dropForTest()
-                c.turnTimer.first { it == null }
-                c.status.first { it == ClientStatus.Connected }
-                val back = c.turnTimer.first { it != null }!! // the same seq as before the drop, so freshLink let it in
-                assertEquals(0, back.seat)
+                // The same seq as before the drop comes back after the reconnect; freshLink lets it in.
+                withTimeout(15.seconds) { while (seen.size < 3) kotlinx.coroutines.delay(20) }
+                rec.cancel()
+                assertEquals(listOf(true, false, true), seen.take(3).map { it != null }, "timer before, while down, after")
+                assertEquals(0, seen[2]!!.seat)
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")

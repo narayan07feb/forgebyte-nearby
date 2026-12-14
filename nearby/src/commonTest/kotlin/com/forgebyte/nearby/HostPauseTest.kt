@@ -346,9 +346,13 @@ class HostPauseTest {
 
     @Test // PR-23: a clock that stops because the game has no move to play for the seat is dropped on every screen
     fun givenTurnClock_whenTheDueMoveIsNotPlayable_thenEveryViewDropsTheClock() {
-        val noBot = object : FakeGame() { override fun botMove(state: FakeState, seat: Int): FakeMove? = null }
+        val noBot = object : FakeGame() {
+            override fun botMove(state: FakeState, seat: Int): FakeMove? = null
+            override fun currentSeat(state: FakeState, seatCount: Int) = state.turn // the default asks botMove
+        }
         val h = Harness(noBot, Harness.config(turnTimeoutMs = 10_000))
-        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.start(seed = 3)
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true))
+        assertEquals(TurnInfo(0, 10_000), h.room.start(seed = 3).viewMsgs("a").single().turn)
         h.now = 10_000
         val out = h.room.tick()
         val stop = out.viewMsgs("a").single()

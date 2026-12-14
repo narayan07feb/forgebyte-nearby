@@ -140,8 +140,31 @@ class OffTurnBotTest {
         assertEquals(1, t.state.turn, "nothing was played for seat 1")
         assertNull(stop.to("a").filterIsInstance<HostMsg.View>().last().turn, "the stopped clock stayed on screen")
         assertEquals(1_000L, t.room.nextWakeAt, "the bots' plan was dropped with the clock")
-        t.at(1_000)
+        val caught = t.at(1_000)
         assertEquals(listOf(0, 0, 1), t.state.snaps)
+        assertEquals(1, t.state.turn)
+        assertNull(caught.to("a").filterIsInstance<HostMsg.View>().last().turn, "the stopped clock started again")
+        assertEquals(null, t.room.nextWakeAt)
+    }
+
+    @Test // the other way round: a planned bot move the game refuses stops alone, and the human's clock still runs out
+    fun givenHumanClockRunning_whenTheBotsPlannedMoveIsRefused_thenOnlyThePlanGoesAndTheClockStillFires() {
+        val inner = SnapGame()
+        val refusesBotSnaps = object : NearbyGame<SnapState, SnapMove, SnapView> by inner {
+            override fun apply(state: SnapState, seat: Int, move: SnapMove) =
+                if (move is SnapMove.Snap && seat == 2) Result.failure(IllegalStateException("No.")) else inner.apply(state, seat, move)
+        }
+        val t = (1L..500L).firstNotNullOf { seed ->
+            val h = Harness(refusesBotSnaps, Harness.config(botDelayMs = 500, turnTimeoutMs = 1_000))
+            h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot()
+            Table(h).also { it.track(h.room.start(seed)) }.takeIf { it.state.hands[0].any(SnapGame::even) }
+        }
+        t.hostOpensSnap() // the bot's catch is planned for 500, seat 1's clock ends at 1 000
+        t.at(500)
+        assertEquals(listOf(0, 0, 0), t.state.snaps, "the refused catch was played")
+        assertEquals(1_000L, t.room.nextWakeAt, "seat 1's clock went with the refused plan")
+        t.at(1_000)
+        assertEquals(2, t.state.turn, "the timer did not play for seat 1")
     }
 
     @Test

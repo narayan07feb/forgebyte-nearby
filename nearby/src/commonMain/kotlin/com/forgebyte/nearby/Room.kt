@@ -207,8 +207,8 @@ public class Room<S, M, V>(
 
     /**
      * The host is back: the turn deadline, a planned bot move and each join request keep the time they had left, and
-     * every away seat gets a fresh full reconnect window from now. Every seat gets its view again with the time left.
-     * Without a [pause], nothing changes.
+     * every away seat gets a fresh full reconnect window from now. While a turn clock runs, every seat gets its view
+     * again with the time left. Without a [pause] it only does what any room call does first: the work already due.
      */
     public fun resume(): List<RoomOutput> = step {
         val at = pausedAt ?: return@step
@@ -531,7 +531,8 @@ public class Room<S, M, V>(
                 turnSeat = null
                 turnDeadline = null
             }
-            human != turnSeat || turnDeadline == null || restartClockFor == human -> {
+            // Not on a null deadline alone: a clock stopped for want of a move stays stopped until the turn moves on.
+            human != turnSeat || restartClockFor == human -> {
                 turnSeat = human
                 turnDeadline = roomNow() + config.turnTimeoutMs
             }
