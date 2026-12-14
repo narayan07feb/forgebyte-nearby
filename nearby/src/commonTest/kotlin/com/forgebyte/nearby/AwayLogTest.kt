@@ -8,7 +8,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * The host's pauses and resumes reach the room in order and at the time the app said them (AL-1 to AL-20), however
+ * The host's pauses and resumes reach the room in order and at the time the app said them (AL-1 to AL-24), however
  * late the room lock lets them in. [act] is what NearbyHost does: lock holds, one after the other, until the call ran.
  */
 class AwayLogTest {
@@ -42,15 +42,16 @@ class AwayLogTest {
     private fun List<RoomOutput>.turns() = to(HOST_CONN).filterIsInstance<HostMsg.View>().map { it.turn }
     private fun Harness<*, *, *>.kindOfA() = room.hostLobby.seats[1].kind
 
-    @Test // AL-1: room time stands at a pause the room has not applied yet
+    @Test // AL-1: room time stands at a pause the room has not applied yet, and runs on from a resume
     fun givenAPauseNotAppliedYet_whenTheRoomReadsTheClock_thenTimeStandsAtThePause() {
         t = 1_000; log.publish(away = true)
         t = 50_000
-        assertEquals(1_000, log.read())
+        assertEquals(1_000L, log.live())
         log.publish(away = true) // the same again: no second change
-        while (log.take() != null) Unit
-        assertEquals(50_000, log.read())
-        assertEquals(0, log.waiting)
+        assertEquals(1, log.waiting)
+        log.publish(away = false)
+        t = 50_300
+        assertEquals(1_300L, log.live(), "the 49 000 ms away, which the room has not applied, must not count")
     }
 
     @Test // AL-2: a publish that took its time before a read takes a new time: room time never goes back
@@ -59,18 +60,33 @@ class AwayLogTest {
         var once = true
         val log = AwayLog {
             val sample = t
-            if (once) { once = false; t = 101; seen = log2read() }
+            if (once) { once = false; t = 101; seen = log2!!.live() }
             sample
         }
         log2 = log
         t = 99
         log.publish(away = true)
         assertEquals(101, seen)
-        assertTrue(log.read() >= seen, "room time went back from $seen to ${log.read()}")
+        assertTrue(log.live() >= seen, "room time went back from $seen to ${log.live()}")
     }
 
     private var log2: AwayLog? = null
-    private fun log2read() = log2!!.read()
+
+    @Test // AL-23: the same for a call's claimed time: a publish that took its time before the claim takes a new one
+    fun givenAClaimBetweenAPublishTimeAndItsStore_whenThePublishLands_thenItIsNotBeforeTheClaimedTime() {
+        var claimed: Long? = null
+        var once = true
+        val log = AwayLog {
+            val sample = t
+            if (once) { once = false; t = 101; claimed = log2!!.claim() }
+            sample
+        }
+        log2 = log
+        t = 99
+        log.publish(away = true)
+        assertEquals(101L, claimed)
+        assertEquals(101L, log.take()!!.at, "the pause was recorded before a time a room call already took")
+    }
 
     @Test // AL-3: a turn that ends after the stop is not played by a call that runs first
     fun givenTurnEndsAfterTheStop_whenAnotherCallRunsFirst_thenNoMoveAndTheTurnClockGoes() {
@@ -195,7 +211,7 @@ class AwayLogTest {
         onChange = { if (it) { t = 2_000; log.publish(away = false) } }
         var pausedAtCall = true
         h.act { pausedAtCall = isPaused; tick() }
-        assertTrue(!pausedAtCall)
+        assertFalse(pausedAtCall)
         assertEquals(0, log.waiting)
     }
 
@@ -267,15 +283,13 @@ class AwayLogTest {
         assertEquals(1, calls)
     }
 
-    @Test // AL-16: changes added between takes still come out oldest first, and room time stands at the oldest
+    @Test // AL-16: changes added between takes still come out oldest first
     fun givenChangesAddedBetweenTakes_whenTaken_thenOldestFirst() {
         t = 1; log.publish(away = true)
         t = 2; log.publish(away = false)
         assertEquals(1L, log.take()!!.at)
         t = 3; log.publish(away = true)
         t = 4; log.publish(away = false)
-        t = 100
-        assertEquals(2L, log.read())
         assertEquals(listOf(2L, 3L, 4L), List(3) { log.take()!!.at })
         assertNull(log.take())
         assertEquals(0, log.waiting)
@@ -347,5 +361,60 @@ class AwayLogTest {
         t = 200_000
         val turns = h.act { tick() }.turns()
         assertEquals(listOf(TurnInfo(seat = 0, endsInMs = 500), null), turns, "the resume's countdown, then the pause's stop")
+    }
+
+    @Test // AL-21: a pause and a resume recorded while a slow game call runs do not eat the turn that call starts
+    fun givenAPauseAndAResumeRecordedInsideASlowNewGame_whenTheyReachTheRoom_thenTheFirstTurnHasItsFullTime() {
+        val slow = object : FakeGame() {
+            override fun newGame(seats: Int, seed: Long): FakeState {
+                t = 5_000; log.publish(away = true)
+                t = 8_000; log.publish(away = false)
+                t = 21_000
+                return super.newGame(seats, seed)
+            }
+        }
+        val h = harness(slow, turnTimeoutMs = 10_000)
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true))
+        t = 1_000
+        h.act { start(seed = 3) } // the turn starts at 21 000
+        val before = h.room.state
+        assertEquals(TurnInfo(seat = 0, endsInMs = 10_000), h.act { tick() }.turns().last())
+        t = 30_999; h.act { tick() }
+        assertEquals(before, h.room.state, "the first turn was played before its time ran out")
+        t = 31_000; h.act { tick() }
+        assertNotEquals(before, h.room.state)
+    }
+
+    @Test // AL-22: a turn that starts while paused, after a resume the room has not got yet, has its full time from then
+    fun givenRoomPaused_whenAResumeIsRecordedInsideTheSlowMoveThatStartsATurn_thenTheTurnHasItsFullTime() {
+        var during: () -> Unit = {}
+        val game = object : FakeGame() {
+            override fun apply(state: FakeState, seat: Int, move: FakeMove): Result<FakeState> {
+                val d = during
+                during = {}
+                d()
+                return super.apply(state, seat, move)
+            }
+        }
+        val h = harness(game, turnTimeoutMs = 10_000).withA()
+        t = 1_000; h.act { hostMove(FakeMove(state!!.hands[0].first())) } // seat 1's turn
+        t = 2_000; log.publish(away = true); h.act { tick() }
+        t = 20_000
+        during = { t = 30_000; log.publish(away = false); t = 40_000 }
+        h.act { onMessage("a", move(state!!.hands[1].first())) } // seat 0's turn starts at 40 000, after the resume
+        val before = h.room.state
+        assertEquals(TurnInfo(seat = 0, endsInMs = 10_000), h.act { tick() }.turns().last())
+        t = 49_999; h.act { tick() }
+        assertEquals(before, h.room.state, "the turn lost the time between the resume and its start")
+        t = 50_000; h.act { tick() }
+        assertNotEquals(before, h.room.state)
+    }
+
+    @Test // AL-24: a closed room stays as it is: the host's pause does not mark it paused
+    fun givenRoomClosed_whenTheHostsPauseReachesIt_thenItIsNotPaused() {
+        val h = harness().withA()
+        h.room.hostLeave()
+        h.room.pauseKept()
+        assertFalse(h.room.isPaused)
     }
 }

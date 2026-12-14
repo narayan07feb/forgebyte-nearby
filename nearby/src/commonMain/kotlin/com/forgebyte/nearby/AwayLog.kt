@@ -7,11 +7,12 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * What the host's app said about being in front, in order, each with the time it was recorded, until the room applies
  * it. [publish] runs on the caller's own thread, before any wait for the room lock. A change's time is the clock
  * sample of the publish attempt that stored it: the sample comes before the store, and an attempt whose store fails
- * (the room read its time, or another [publish] or a [take] landed in between) samples again. [read] and [claim] give
+ * (the room read its time, or another [publish] or a [take] landed in between) samples again. [live] and [claim] give
  * the room's time and store a new state object for that reason: room time never goes back, and a change is never
  * recorded before a time the room already used.
  *
  * [follow] is how the host runs a room call; [now] and [live] are the room's two clocks while it does.
+ * Known limit: no test puts a [publish] between [take]'s read and its store (there is no seam for it).
  */
 @OptIn(ExperimentalAtomicApi::class)
 internal class AwayLog(private val elapsed: () -> Long) {
@@ -22,13 +23,14 @@ internal class AwayLog(private val elapsed: () -> Long) {
 
     /**
      * The app's last word and the changes not taken yet, as a queue of two stacks, so adding and taking copy nothing:
-     * [front] has the oldest on top, [back] the newest, and [front] is null only when the queue is empty.
+     * [front] has the oldest on top, [back] the newest, and [front] is null only when the queue is empty. [since] is
+     * the time of the last pause, [gone] all the time between each earlier pause and its resume.
      */
-    private class State(val away: Boolean, val front: Node?, val back: Node?, val size: Int) {
-        fun again() = State(away, front, back, size)
+    private class State(val away: Boolean, val front: Node?, val back: Node?, val size: Int, val since: Long, val gone: Long) {
+        fun again() = State(away, front, back, size, since, gone)
     }
 
-    private val state = AtomicReference(State(false, null, null, 0))
+    private val state = AtomicReference(State(false, null, null, 0, 0, 0))
 
     /** Records a change at the caller's time; nothing when the app already said the same. */
     fun publish(away: Boolean) {
@@ -36,17 +38,24 @@ internal class AwayLog(private val elapsed: () -> Long) {
             val s = state.load()
             if (s.away == away) return
             val c = Change(away, elapsed())
-            val next = if (s.front == null) State(away, Node(c, null), null, 1) else State(away, s.front, Node(c, s.back), s.size + 1)
+            val since = if (away) c.at else s.since
+            val gone = if (away) s.gone else s.gone + c.at - s.since
+            val next = if (s.front == null) State(away, Node(c, null), null, 1, since, gone) else State(away, s.front, Node(c, s.back), s.size + 1, since, gone)
             if (state.compareAndSet(s, next)) return
         }
     }
 
-    /** The room's time: the real time, but never past the first change the room has not applied. */
-    fun read(): Long {
+    /**
+     * The room's clock for what a step starts or shows (a new turn's deadline, a countdown): the real time less the
+     * away time the room has not applied yet. The room moves its clocks on by each pause's length when it applies the
+     * resume, so a turn that starts now ends a full turn time from now, also when a pause or a resume was recorded
+     * while a slow game call ran. While the app is away it stands at the pause.
+     */
+    fun live(): Long {
         while (true) {
             val s = state.load()
             val e = elapsed()
-            if (state.compareAndSet(s, s.again())) return s.front?.let { minOf(it.change.at, e) } ?: e
+            if (state.compareAndSet(s, s.again())) return e - (s.gone + (if (s.away) e - s.since else 0L) - applied)
         }
     }
 
@@ -65,7 +74,7 @@ internal class AwayLog(private val elapsed: () -> Long) {
 
     /**
      * How long the host's timer may sleep before room time [at]; null while a change waits (the next room call applies
-     * it). Only advice, so it reads the clock without [read]'s new state object: that would make a pause recorded at
+     * it). Only advice, so it reads the clock without [live]'s new state object: that would make a pause recorded at
      * this moment sample again, maybe past a deadline it came before, with no room step that used the time.
      */
     fun until(at: Long): Long? = if (waiting > 0) null else at - elapsed()
@@ -83,23 +92,18 @@ internal class AwayLog(private val elapsed: () -> Long) {
                     back = back.next
                 }
             }
-            if (state.compareAndSet(s, State(s.away, front, back, s.size - 1))) return first.change
+            if (state.compareAndSet(s, State(s.away, front, back, s.size - 1, s.since, s.gone))) return first.change
         }
     }
 
-    // Under the room lock only: the time of the room step that runs, and whether what that step starts counts from it too.
+    // Under the room lock only: the time of the room step that runs, the last pause the room got, and the away time
+    // the room has applied (each pause's length, added when its resume goes to the room).
     private var pinned: Long? = null
-    private var pinnedAll = false
+    private var awaySince = 0L
+    private var applied = 0L
 
-    /** The room's clock for what is due: the time of the room step that runs, else [read]. */
-    fun now(): Long = pinned ?: read()
-
-    /**
-     * The room's clock for what a step starts or shows (a new turn's deadline, a countdown): [read], so a slow game
-     * call inside a room call does not eat the new turn's time, and a resume applied late shows the time left now. In a
-     * pause step it is the pause's own time: what the work due before the pause starts, starts there.
-     */
-    fun live(): Long = if (pinnedAll) now() else read()
+    /** The room's clock for what is due: the time of the room step that runs, else [live]. */
+    fun now(): Long = pinned ?: live()
 
     /**
      * One hold of the room lock: the changes that wait, in order, each through [change] at its own time, then [call]
@@ -111,22 +115,23 @@ internal class AwayLog(private val elapsed: () -> Long) {
         repeat(BATCH) {
             val t = claim()
             if (t != null) {
-                pin(t, false, call)
+                pin(t, call)
                 return true
             }
-            take()?.let { c -> pin(c.at, c.away) { change(c.away) } }
+            take()?.let { c ->
+                if (c.away) awaySince = c.at else applied += c.at - awaySince
+                pin(c.at) { change(c.away) }
+            }
         }
         return false
     }
 
-    private inline fun pin(at: Long, all: Boolean, step: () -> Unit) {
+    private inline fun pin(at: Long, step: () -> Unit) {
         pinned = at
-        pinnedAll = all
         try {
             step()
         } finally {
             pinned = null
-            pinnedAll = false
         }
     }
 
