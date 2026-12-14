@@ -1,9 +1,13 @@
 package com.forgebyte.nearby
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -11,9 +15,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -251,6 +260,232 @@ class LoopbackTest {
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // the room clock stops at the pause call: a room call that takes the lock first, past the deadline, plays nothing
+    fun givenTurnClock_whenAnotherRoomCallRunsPastTheDeadlineBeforeThePauseLands_thenNoMoveAndTheTimeLeftComesBack() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
+        val t = AtomicLong() // the host's real time, moved by hand; the room's timer thread reads it too
+        timed.elapsed = { t.get() }
+        try {
+            timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                timed.addBot()
+                timed.canStart.first { it }
+                timed.startGame(seed = 3) // seat 0, the host, moves first; its clock ends at room time 10 000
+                timed.turnTimer.first { it != null }
+                t.set(4_000)
+                timed.pause {
+                    t.set(60_000)
+                    timed.declineRequest(999, "none") // a room call that takes the lock before the pause does
+                    assertTrue(timed.view.value!!.pile.isEmpty(), "a room call after the app stopped played the turn")
+                    assertEquals(null, timed.turnTimer.value, "that call did not apply the pause first")
+                }
+                assertTrue(timed.view.value!!.pile.isEmpty(), "the host's turn was played after the app stopped")
+                assertEquals(null, timed.turnTimer.value)
+                t.set(90_000)
+                timed.resume()
+                val back = timed.turnTimer.first { it != null }!!
+                assertEquals(0, back.seat)
+                // The exact time left is checked in AwayLogTest; the countdown here runs on the real clock.
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // a pause and a resume that both wait for the room lock: the room still sees the pause, then the resume
+    fun givenAQuickPauseAndResume_whenBothWaitForTheRoomLock_thenTheRoomPausesAndResumesAndResendsTheClock() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
+        val t = AtomicLong()
+        timed.elapsed = { t.get() }
+        try {
+            timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                timed.addBot()
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                timed.turnTimer.first { it != null }
+                val seq = timed.seqView.value!!.seq
+                timed.pause {
+                    t.set(30_000)
+                    timed.resume() // the app came back before the pause took the lock
+                }
+                assertTrue(timed.seqView.value!!.seq >= seq + 2, "the room did not pause and resume (views not sent again)")
+                assertEquals(0, timed.turnTimer.value?.seat)
+                assertTrue(timed.view.value!!.pile.isEmpty())
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // leaving does not apply a pause that waits: its due work, a game call that throws, cannot keep the room open
+    fun givenAPauseWhoseDueWorkWouldThrow_whenTheHostLeavesBeforeItLands_thenLeaveReturns() = runBlocking<Unit> {
+        var t = 0L
+        var bug = false
+        val game = object : FakeGame() {
+            override fun botMove(state: FakeState, seat: Int): FakeMove? = if (bug) error("game bug") else super.botMove(state, seat)
+        }
+        val timed = NearbyHost(game, Harness.config(turnTimeoutMs = 10_000), scope) // never opened: no socket, no timer
+        timed.elapsed = { t }
+        timed.addBot()
+        timed.startGame(seed = 3) // the host's turn ends at 10 000
+        bug = true
+        t = 11_000
+        timed.pause { timed.leave() } // throws if leave() ran the pause's due work
+    }
+
+    @Test // a pause whose caller is cancelled before the room lock: the next room call applies it, at its own time
+    fun givenAPauseCallerCancelledBeforeTheRoomLock_whenAnotherRoomCallRuns_thenThePauseIsAppliedFirst() = runBlocking<Unit> {
+        var t = 0L
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope) // never opened: no socket, no timer
+        timed.elapsed = { t }
+        try {
+            timed.addBot()
+            timed.startGame(seed = 3) // the host's turn ends at 10 000
+            t = 4_000
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                timed.pause {
+                    coroutineContext[Job]!!.cancel()
+                    yield() // throws: this caller never takes the room lock
+                }
+            }.join()
+            t = 60_000
+            timed.declineRequest(999, "none")
+            assertTrue(timed.view.value!!.pile.isEmpty(), "the turn was played after the app stopped")
+            assertEquals(null, timed.turnTimer.value, "the pause of the cancelled caller did not reach the room")
+        } finally {
+            timed.leave()
+        }
+    }
+
+    /** A pause whose caller is cancelled before the room lock: it is recorded, and only the timer is left to apply it. */
+    private suspend fun NearbyHost<*, *, *>.pauseByACancelledCaller() = coroutineScope {
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            pause {
+                coroutineContext[Job]!!.cancel()
+                yield() // throws: this caller never takes the room lock
+            }
+        }
+    }
+
+    /** Runs [check] on an opened host in a game, at 4 s of its 10 s turn; then the timer must have applied the pause. */
+    private fun withTimerRunning(prepare: (NearbyHost<*, *, *>) -> Unit, check: suspend () -> Unit) = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
+        val t = AtomicLong()
+        timed.elapsed = { t.get() }
+        prepare(timed)
+        try {
+            timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                timed.addBot()
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                timed.turnTimer.first { it != null }
+                t.set(4_000)
+                check()
+                timed.turnTimer.first { it == null }
+                assertTrue(timed.view.value!!.pile.isEmpty())
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // the pause comes while the timer sleeps: its wake signal ends that sleep
+    fun givenTheTimerSleeps_whenAPauseCallerIsCancelledBeforeTheRoomLock_thenThePauseWakesTheTimer() {
+        val armed = AtomicBoolean()
+        val drained = AtomicBoolean() // a tick after the setup has ended: it takes any signal the setup left
+        val recorded = AtomicBoolean()
+        val woken = CompletableDeferred<Boolean>()
+        withTimerRunning({ host ->
+            host.beforeTimerSleep = {
+                if (drained.compareAndSet(true, false)) {
+                    host.pauseByACancelledCaller()
+                    recorded.set(true)
+                }
+            }
+            host.afterTimerTick = {
+                if (recorded.compareAndSet(true, false)) woken.complete(it)
+                if (armed.compareAndSet(true, false)) drained.set(true)
+            }
+        }) {
+            armed.set(true)
+            assertTrue(woken.await(), "the timer slept its full time with a pause waiting")
+        }
+    }
+
+    @Test // the pause comes as a tick ends, which takes its wake signal: the timer must not sleep on it
+    fun givenATickTakesTheWakeSignalOfAPause_whenTheTimerChoosesItsNextWait_thenItDoesNotSleep() {
+        val armed = AtomicBoolean()
+        val recorded = AtomicBoolean()
+        val wait = CompletableDeferred<Long>()
+        val woken = CompletableDeferred<Boolean>()
+        withTimerRunning({ host ->
+            host.afterTimerTick = {
+                if (wait.isCompleted) woken.complete(it)
+                if (armed.compareAndSet(true, false)) {
+                    host.pauseByACancelledCaller()
+                    recorded.set(true)
+                }
+            }
+            host.beforeTimerSleep = { if (recorded.compareAndSet(true, false)) wait.complete(it) }
+        }) {
+            armed.set(true)
+            assertEquals(0L, wait.await())
+            assertFalse(woken.await(), "the signal was still there, so this did not test a tick that took it")
+        }
+    }
+
+    @Test // the host's own wiring of AL-17: a game call slower than the turn time does not eat the turn it starts
+    fun givenNewGameSlowerThanTheTurnTime_whenTheHostStarts_thenTheFirstTurnIsNotPlayedBeforeItsTime() = runBlocking<Unit> {
+        var t = 0L
+        val slow = object : FakeGame() {
+            override fun newGame(seats: Int, seed: Long): FakeState {
+                t += 15_000
+                return super.newGame(seats, seed)
+            }
+        }
+        val timed = NearbyHost(slow, Harness.config(turnTimeoutMs = 10_000), scope) // never opened: no socket, no timer
+        timed.elapsed = { t }
+        try {
+            timed.addBot()
+            timed.startGame(seed = 3) // seat 0, the host, moves first
+            assertEquals(0, timed.turnTimer.value?.seat, "no countdown for the first turn")
+            t += 9_999
+            timed.declineRequest(999, "none") // any room call: it plays what is due first
+            assertTrue(timed.view.value!!.pile.isEmpty(), "the first turn was played before its time ran out")
+            t += 1
+            timed.declineRequest(999, "none")
+            assertTrue(timed.view.value!!.pile.isNotEmpty(), "the first turn was not played when its time ran out")
+        } finally {
+            timed.leave()
+        }
+    }
+
+    @Test // the host's own wiring of AL-13: a game call that throws in the work due before a pause does not lose the pause
+    fun givenTheDueWorkOfAPauseThrows_whenARoomCallRunsLater_thenTheHostIsPausedAndNothingIsPlayed() = runBlocking<Unit> {
+        var t = 0L
+        var bug = false
+        val game = object : FakeGame() {
+            override fun botMove(state: FakeState, seat: Int): FakeMove? = if (bug) error("game bug") else super.botMove(state, seat)
+        }
+        val timed = NearbyHost(game, Harness.config(turnTimeoutMs = 10_000), scope) // never opened: no socket, no timer
+        timed.elapsed = { t }
+        try {
+            timed.addBot()
+            timed.startGame(seed = 3) // the host's turn ends at 10 000
+            bug = true
+            t = 11_000
+            assertTrue(runCatching { timed.pause() }.isFailure, "the game's error did not reach the caller")
+            t = 60_000
+            timed.declineRequest(999, "none") // still armed: a room that was not paused would ask the game again and throw
+            assertTrue(timed.view.value!!.pile.isEmpty())
+        } finally {
+            bug = false
+            timed.leave()
         }
     }
 

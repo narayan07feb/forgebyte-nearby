@@ -178,8 +178,19 @@ public class Room<S, M, V>(
     public val isPaused: Boolean get() = pausedAt != null
     private var pausedAt: Long? = null
 
-    /** The room's time: it stands still at the pause, so a clock set while paused starts there and [resume] shifts it. */
-    private fun roomNow() = pausedAt ?: clock()
+    /**
+     * The time for what a room call starts or shows after its due work: a new turn's deadline, a planned bot move, a join
+     * request, a countdown. The host sets it apart from [clock], which it holds still for the whole call: a slow game
+     * call inside a room call must not eat a new turn's time. The host's clock also knows a resume this room has not
+     * got yet, so it is asked while paused too. Null (a room used directly): [clock], standing still at the pause.
+     */
+    internal var liveClock: (() -> Long)? = null
+
+    /**
+     * The room's time for what starts now. Without [liveClock] it stands still at the pause, so a clock set while paused
+     * starts there and [resume] shifts it; the host's [liveClock] stands still by itself while the app is away.
+     */
+    private fun roomNow() = liveClock?.invoke() ?: pausedAt ?: clock()
 
     /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
     private fun resendTurnClock() {
@@ -203,6 +214,18 @@ public class Room<S, M, V>(
         pausedAt = clock()
         resendTurnClock()
         broadcastLobby()
+    }
+
+    /**
+     * [pause] as the host applies it: the room is paused even when the work due before the pause throws (a game bug),
+     * so later calls do not play deadlines while the app is away. The error goes to the room call that applied the
+     * pause, which may be another caller's; that step's messages are lost, so screens show the pause with the room's next
+     * message.
+     */
+    internal fun pauseKept(): List<RoomOutput> = try {
+        pause()
+    } finally {
+        if (!isPaused && phase != Phase.CLOSED) pausedAt = clock()
     }
 
     /**
@@ -606,7 +629,7 @@ public class Room<S, M, V>(
         val conn = seats[seat].conn ?: return
         val view = NearbyProtocol.json.encodeToJsonElement(game.viewSerializer, game.viewFor(state ?: return, seat))
         // None while paused, and none for a clock already run out (the next room call plays for that seat).
-        val turn = turnDeadline?.takeUnless { isPaused }?.let { it - clock() }?.takeIf { it > 0 }?.let { TurnInfo(turnSeat!!, it) }
+        val turn = turnDeadline?.takeUnless { isPaused }?.let { it - roomNow() }?.takeIf { it > 0 }?.let { TurnInfo(turnSeat!!, it) }
         out += RoomOutput.Send(conn, HostMsg.View(seq, view, turn))
     }
 

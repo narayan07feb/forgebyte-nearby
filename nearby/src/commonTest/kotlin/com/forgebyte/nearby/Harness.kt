@@ -8,10 +8,12 @@ class Harness<S, M, V>(
     val config: RoomConfig = config(),
     /** Each connection's check code; by default "code-<conn>", so a retry on a new connection gets a new code. */
     checkCodeOf: (conn: String) -> String = { "code-$it" },
+    /** The room's clock; by default [now]. */
+    clock: (() -> Long)? = null,
 ) {
     var now = 0L
     private var tokens = 0
-    val room = Room(game, config, clock = { now }, newToken = { "tok${++tokens}" }, checkCodeOf = checkCodeOf)
+    val room = Room(game, config, clock = clock ?: { now }, newToken = { "tok${++tokens}" }, checkCodeOf = checkCodeOf)
 
     /** Accepts request [id] with the check code it shows now, as a host that just compared it. */
     fun accept(id: Int) = room.acceptRequest(id, codeOf(id))
