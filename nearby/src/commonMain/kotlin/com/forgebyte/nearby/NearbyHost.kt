@@ -37,6 +37,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.concurrent.Volatile
 import kotlin.reflect.KClass
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -44,8 +45,8 @@ import kotlin.time.TimeSource
  * The host phone: runs a [Room] behind a Ktor WebSocket server and plays seat 0 itself. Joiners connect with
  * [NearbyClient]. Every room call runs under one lock, so the room sees one event at a time.
  *
- * An error your game throws while the host's timer plays a bot's move or a turn that ran out does not end the room: the
- * timer tries again a second later. The [CoroutineExceptionHandler] of [scope] gets that error, once per class of error
+ * An error your game throws in a bot's move or in a turn that ran out does not end the room: the host's timer tries that
+ * work again a second later. The [CoroutineExceptionHandler] of [scope] gets that error, once per class of error
  * in a room. Give [scope] one: without it only [NearbyTrace] shows the error.
  */
 public class NearbyHost<S, M, V>(
@@ -77,7 +78,9 @@ public class NearbyHost<S, M, V>(
     internal var beforeTimerSleep: suspend (waitMs: Long) -> Unit = {} // tests read the timer's next wait, or record a pause after it was chosen
     internal var afterTimerTick: suspend (woken: Boolean) -> Unit = {} // tests record a pause here, where its wake signal is taken next
     internal var afterGameError = 1.seconds // tests make it long, to see what ends the wait
-    private val reported = mutableSetOf<KClass<*>>() // only the timer uses it
+    private val reported = mutableSetOf<KClass<*>>() // used under [lock]
+    /** The timer plays no due work before this, as it failed less than [afterGameError] ago, unless a pause or resume waits. */
+    @Volatile private var rest = TimeSource.Monotonic.markNow()
     private val wake = Channel<Unit>(Channel.CONFLATED) // tells the ticker to read the room's next wake time again
     internal var randomBytes: (Int) -> ByteArray = ::secureRandomBytes // replaced only by tests
     @Volatile internal var beforeAnswerLock: suspend () -> Unit = {} // tests park an answer here: the last step before the room lock
@@ -142,7 +145,6 @@ public class NearbyHost<S, M, V>(
         // Wake exactly when the room next has something due (a paced bot move, a turn deadline), at least every second,
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
         jobs += scope.launch {
-            var rest = TimeSource.Monotonic.markNow() // after a game error: no tick before this, unless a pause or resume waits
             while (isActive) {
                 // Only how long to sleep: the tick itself takes its time in act(), after any pause or resume that waits.
                 // A change that waits goes now: the last tick may have taken its wake signal.
@@ -153,12 +155,10 @@ public class NearbyHost<S, M, V>(
                 val woken = withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() } != null
                 if (away.waiting == 0 && rest.hasNotPassedNow()) continue
                 try {
-                    act { tick() }
-                } catch (e: Throwable) {
-                    ensureActive() // a cancelled timer ends; a cancellation the game threw itself is an error like any other
-                    rest = TimeSource.Monotonic.markNow() + afterGameError // the same work is still due: do not spin on it
-                    report(e)
-                    continue
+                    act { playDueWork() }
+                } catch (e: Throwable) { // the work is done, but the host's screen could not read its view
+                    ensureActive() // a cancelled timer ends
+                    lock.withLock { report(e) }
                 }
                 afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
@@ -169,13 +169,15 @@ public class NearbyHost<S, M, V>(
     }
 
     /**
-     * The game threw in the timer: the app's handler gets the error, once per kind in this room, as a bug that repeats
-     * every second would fill the app's crash reports. A handler that throws does not stop the timer.
+     * A game error that no caller gets: the app's handler gets it, once per class in this room, as a bug that repeats
+     * every second would fill the app's crash reports. Not on the timer itself, which a slow handler must not hold up.
      */
     private fun report(e: Throwable) {
         if (!reported.add(e::class)) return
-        trace("host: game error in the timer: ${errorName(e)}")
-        runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
+        scope.launch {
+            trace("host: game error in the timer: ${errorName(e)}")
+            runCatching { scope.coroutineContext[CoroutineExceptionHandler]?.handleException(scope.coroutineContext, e) }
+        }
     }
 
     /** What a joiner types or scans when discovery does not work on this network. Call after [open]. */
@@ -270,7 +272,7 @@ public class NearbyHost<S, M, V>(
     private suspend fun lifecycle(away: Boolean, beforeLock: suspend () -> Unit) {
         this.away.publish(away)
         wake.trySend(Unit) // if this caller is cancelled before the room lock, the timer applies the change now, not up to a second later
-        act(beforeLock) { tick() }
+        act(beforeLock) { playDueWork() }
     }
 
     /** Ends the room for everyone, then stops the server. */
@@ -379,6 +381,9 @@ public class NearbyHost<S, M, V>(
             send(room.call())
             true
         }
+        val e = room.dueError.also { room.dueError = null }
+        rest = TimeSource.Monotonic.markNow() + if (e == null) Duration.ZERO else afterGameError // that work is still due: do not spin on it
+        e?.let(::report)
         _canStart.value = room.canStart
         _joinRequests.value = room.joinRequests
         wake.trySend(Unit)
@@ -390,7 +395,11 @@ public class NearbyHost<S, M, V>(
         for (out in outs) when (out) {
             is RoomOutput.Send -> if (out.conn == HOST_CONN) {
                 // A view the game cannot read back: the host's screen waits for the next one, the joiners still get theirs.
-                try { showOnHost(out.msg) } catch (e: Throwable) { error = e }
+                try {
+                    showOnHost(out.msg)
+                } catch (e: Throwable) {
+                    if (error == null) error = e else if (error !== e) error.addSuppressed(e)
+                }
             } else {
                 // A joiner that cannot keep up is dropped; it comes back through the reconnect window.
                 outboxes[out.conn]?.let { if (it.trySend(NearbyProtocol.encode(out.msg)).isFailure) it.close() }

@@ -18,7 +18,7 @@ class GameErrorTest {
         private var left = 0
         var thrown = false
 
-        fun arm(call: Int) { left = call }
+        fun arm(call: Int) { left = call; thrown = false }
 
         private fun call() {
             if (left > 0 && --left == 0) { thrown = true; error("game bug") }
@@ -52,7 +52,7 @@ class GameErrorTest {
         ).noTokens()
 
         /** All that a screen or the timer can see of the room now. */
-        fun seen() = listOf(h.room.phase, h.room.state, h.room.nextWakeAt, h.room.hostLobby, h.room.canStart, h.room.joinRequests)
+        fun seen() = listOf(h.room.phase, h.room.state, h.room.nextWakeAt, h.room.hostLobby, h.room.canStart, h.room.joinRequests, h.room.isPaused)
     }
 
     /** Host and joiner "a", with [bots] bots behind them, not started. */
@@ -99,7 +99,7 @@ class GameErrorTest {
 
     @Test
     fun givenAGameThatThrowsInAnyCall_whenTheHostStarts_thenTheLobbyIsUntouchedAndTheNextStartDeals() {
-        for (delay in listOf(0L, 1_000L)) sweep("start", 5, { lobby(2, delay, 10_000, Fragile()) }) { h.room.start(seed = 3).noTokens() }
+        for (delay in listOf(0L, 1_000L)) sweep("start", 5, { lobby(1, delay, 10_000, Fragile()) }) { h.room.start(seed = 3).noTokens() }
     }
 
     @Test
@@ -112,10 +112,31 @@ class GameErrorTest {
 
     @Test
     fun givenAGameThatThrowsInAnyCall_whenABotsMoveOrATurnIsDue_thenTheNextTickPlaysItOnce() {
-        sweep("bot", 6, { lobby(2, 1_000, 10_000, Fragile()) }, { h.room.start(seed = 3); hostPlays(); aPlays(); h.now = 1_000 }) { tick() }
-        for (delay in listOf(0L, 1_000L)) for (keeps in listOf(false, true)) {
-            sweep("turn", 6, { lobby(2, delay, 10_000, Fragile(keepsTurn = keeps)) }, { h.room.start(seed = 3); h.now = 10_000 }) { tick() }
+        for (pause in listOf(false, true)) { // a pause plays the due work itself, before it stops the room
+            sweep("bot", 6, { lobby(2, 1_000, 10_000, Fragile()) }, { botIsDue() }, pause) { tick() }
+            for (delay in listOf(0L, 1_000L)) for (keeps in listOf(false, true)) {
+                sweep("turn", 6, { lobby(2, delay, 10_000, Fragile(keepsTurn = keeps)) }, { h.room.start(seed = 3); h.now = 10_000 }, pause) { tick() }
+            }
         }
+    }
+
+    private fun Table.botIsDue() { h.room.start(seed = 3); hostPlays(); aPlays(); h.now = 1_000 }
+
+    @Test // some players' views are made before the one that throws: they must not go out with the other call
+    fun givenAGameThatThrowsInAnyCall_whenAnotherRoomCallMeetsTheDueMove_thenNothingOfThatMoveGoesOut() {
+        var n = 1
+        while (true) {
+            val t = lobby(2, 1_000, 10_000, Fragile()).apply { botIsDue() }
+            val was = t.seen()
+            t.game.arm(n)
+            val out = t.h.room.declineRequest(99, "none")
+            if (!t.game.thrown) break
+            assertEquals(emptyList(), out, "game call $n")
+            assertEquals(was, t.seen(), "game call $n")
+            assertEquals("game bug", t.h.room.dueError?.message, "the host hears of it, also when the next try goes well")
+            n++
+        }
+        assertTrue(n > 6)
     }
 
     @Test
@@ -182,6 +203,7 @@ class GameErrorTest {
             t.h.now = 60_000
             game.arm(throwAt)
             t.h.room.resume()
+            assertTrue(game.thrown)
             assertFalse(t.h.room.isPaused)
             assertEquals(66_000L, t.h.room.nextWakeAt)
         }

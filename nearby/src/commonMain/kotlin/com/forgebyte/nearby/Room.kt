@@ -98,10 +98,16 @@ public class Room<S, M, V>(
         var heldToken: String? = null,
     )
 
-    private class Pending(val id: Int, var conn: String, val name: String, var at: Long, var checkCode: String, val joinId: String?) {
+    private data class Pending(
+        val id: Int,
+        var conn: String,
+        val name: String,
+        var at: Long,
+        var checkCode: String,
+        val joinId: String?,
         /** Every code this request has shown; a retry must not show one again under the same id. */
-        val shownCodes = mutableSetOf(checkCode)
-    }
+        val shownCodes: MutableSet<String> = mutableSetOf(checkCode),
+    )
 
     private val seats = mutableListOf(Seat(cleanName(config.hostName, 0), SeatKind.HOST, HOST_CONN))
     private val pending = mutableListOf<Pending>()
@@ -183,6 +189,12 @@ public class Room<S, M, V>(
         if (phase != Phase.CLOSED) undoOnError(::playDue)?.let { throw it }
         return out
     }
+
+    /** [tick] for the host: an error in the due work goes to [dueError] and not to the caller. */
+    internal fun playDueWork(): List<RoomOutput> = step {}
+
+    /** The first error of due work that a room call other than [tick] met. The host takes it, reports it and clears it. */
+    internal var dueError: Throwable? = null
 
     /** True between [pause] and [resume]. */
     public val isPaused: Boolean get() = pausedAt != null
@@ -339,13 +351,13 @@ public class Room<S, M, V>(
     /**
      * One room call: the work already due, then [block]. All or nothing: when a game call in [block] throws, the room is
      * as it was before the call and the error goes to the caller. An error in the due work is not this caller's: that
-     * work is undone and stays due, so the next [tick] tries it again and throws it there.
+     * work is undone and stays due, and the error goes to [dueError].
      */
     private inline fun step(block: () -> Unit): List<RoomOutput> {
         out = mutableListOf()
         if (phase != Phase.CLOSED) {
             undoOnError {
-                undoOnError(::playDue)
+                undoOnError(::playDue)?.let { if (dueError == null) dueError = it }
                 block()
             }?.let { throw it }
         }
@@ -369,13 +381,11 @@ public class Room<S, M, V>(
         }
     }
 
-    /**
-     * Puts back everything that a game call can leave half done. Not [pausedAt]: no game call follows it unguarded. A
-     * [Pending] is kept as it is: no game call follows a change inside one.
-     */
+    /** Keeps the whole room as it is now; the answer puts it back. */
     private fun undo(): () -> Unit {
         val seats0 = seats.map { it.copy() }
-        val pending0 = pending.toList()
+        val pending0 = pending.map { it.copy(shownCodes = it.shownCodes.toMutableSet()) }
+        val (nextRequest0, pausedAt0) = nextRequest to pausedAt
         val out0 = out.size
         val (phase0, state0, plan0) = Triple(phase, state, plan)
         val (botAt0, turnSeat0, turnDeadline0) = Triple(botAt, turnSeat, turnDeadline)
@@ -383,6 +393,7 @@ public class Room<S, M, V>(
         return {
             seats.clear(); seats += seats0
             pending.clear(); pending += pending0
+            nextRequest = nextRequest0; pausedAt = pausedAt0
             out.subList(out0, out.size).clear()
             phase = phase0; state = state0; plan = plan0
             botAt = botAt0; turnSeat = turnSeat0; turnDeadline = turnDeadline0
