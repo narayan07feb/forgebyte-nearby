@@ -28,6 +28,7 @@ git diff <last tag>..<release commit> -- nearby/src/commonMain nearby/src/androi
 ```
 
 - Any `public` line removed or changed: MAJOR.
+  A public line whose signature is unchanged and only its body text changed (expression body) is not a public change.
 - `PROTOCOL_VERSION` or `CRYPTO_VERSION` changed, or a serialized message type changed: MAJOR.
 - Only `public` lines added, or a new module: MINOR.
 - Neither: PATCH.
