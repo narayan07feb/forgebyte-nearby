@@ -226,8 +226,10 @@ class GameErrorTest {
             // The host's due turn goes well, then a's own move throws.
             assertFailsWith<IllegalStateException> { h.room.onMessage("a", ClientMsg.Move(move, null)) }
             assertEquals(1, told.size)
+            assertEquals(0, h.room.state!!.pile.size)
             h.room.declineRequest(99, "none")
             assertEquals(null, told[1])
+            assertEquals(1, h.room.state!!.pile.size, "the host's due turn is played now")
         }
     }
 

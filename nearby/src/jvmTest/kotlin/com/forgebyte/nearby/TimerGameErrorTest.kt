@@ -1,6 +1,7 @@
 package com.forgebyte.nearby
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -51,6 +52,7 @@ class TimerGameErrorTest {
     private var timerSleeps: suspend (waitMs: Long) -> Unit = {} // runs in the timer, after it read its next wait
     @Volatile private var sleeps = 0 // how often the timer went to sleep
     @Volatile private var viewBug = false // the host cannot read back its next view
+    private var readingView: () -> Unit = {} // runs in the timer, before that view fails
     private lateinit var scope: CoroutineScope
     private lateinit var host: NearbyHost<FakeState, FakeMove, FakeView>
 
@@ -62,7 +64,7 @@ class TimerGameErrorTest {
     }
 
     /** A host and one bot whose first moves throw [throws], one each; the host has played, so the bot is next. */
-    private suspend fun hostWhoseBotThrows(vararg throws: Throwable, handler: Boolean = true) {
+    private suspend fun hostWhoseBotThrows(vararg throws: Throwable, handler: Boolean = true, turnMs: Long = 0, thread: CoroutineDispatcher = Dispatchers.Default) {
         val left = ArrayDeque(throws.toList())
         val game = object : FakeGame(cardsEach = 6) {
             override fun apply(state: FakeState, seat: Int, move: FakeMove): Result<FakeState> {
@@ -76,17 +78,17 @@ class TimerGameErrorTest {
 
             override val viewSerializer = object : KSerializer<FakeView> by FakeView.serializer() {
                 override fun deserialize(decoder: Decoder): FakeView {
-                    if (viewBug) { viewBug = false; error("view bug") }
+                    if (viewBug) { viewBug = false; readingView(); error("view bug") }
                     return FakeView.serializer().deserialize(decoder)
                 }
             }
         }
         scope = CoroutineScope(
-            SupervisorJob() + Dispatchers.Default +
+            SupervisorJob() + thread +
                 if (handler) CoroutineExceptionHandler { _, e -> errors += e; handling(); reporting() } else EmptyCoroutineContext,
         )
         NearbyTrace.sink = { if ("game error" in it) { traced += it; reporting() } }
-        host = NearbyHost(game, Harness.config(botDelayMs = 50), scope)
+        host = NearbyHost(game, Harness.config(botDelayMs = 50, turnTimeoutMs = turnMs), scope)
         host.afterGameError = afterGameError
         host.beforeTimerSleep = { timerSleeps(it); sleeps++ }
         host.open(bindHost = LOOPBACK)
@@ -248,12 +250,25 @@ class TimerGameErrorTest {
     @Test
     fun givenAViewTheHostCannotReadBack_whenTheTimerPlaysABotMove_thenItIsReportedAndTheTimerGoesOn() = runBlocking<Unit> {
         withTimeout(20.seconds) {
-            botMoves = { viewBug = true }
-            hostWhoseBotThrows()
+            botMoves = { botMoves = {}; viewBug = true }
+            hostWhoseBotThrows(turnMs = 60_000)
             until { errors.size == 1 }
             assertEquals("view bug", errors.single().message)
-            val n = sleeps
-            until { sleeps >= n + 2 }
+            host.pause(); host.resume() // with a turn clock, this sends every view again
+            theGameGoesOn()
+        }
+    }
+
+    @Test
+    fun givenAViewTheHostCannotReadBack_whenTheHostLeavesAtThatMoment_thenItIsStillReported() = runBlocking<Unit> {
+        withTimeout(20.seconds) {
+            botMoves = { viewBug = true }
+            // On one thread the order is fixed: the leave waits for the room lock, gets it before the timer does, and ends the timer.
+            val thread = Dispatchers.Default.limitedParallelism(1)
+            readingView = { launch(thread, CoroutineStart.UNDISPATCHED) { host.leave() } }
+            hostWhoseBotThrows(thread = thread)
+            until { errors.size == 1 && host.jobsDoneForTest() }
+            assertEquals("view bug", errors.single().message)
         }
     }
 

@@ -161,8 +161,8 @@ public class NearbyHost<S, M, V>(
                 try {
                     act { if (rest.hasNotPassedNow()) emptyList() else playDueWork() } // a pause or resume that waits goes first
                 } catch (e: Throwable) { // the work is done, but the host's screen could not read its view
-                    ensureActive() // a cancelled timer ends
-                    lock.withLock { report(e) }
+                    if (e is CancellationException) ensureActive() // a cancelled timer ends
+                    withContext(NonCancellable) { lock.withLock { report(e) } } // also when the host leaves at this moment
                 }
                 afterTimerTick(woken)
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
