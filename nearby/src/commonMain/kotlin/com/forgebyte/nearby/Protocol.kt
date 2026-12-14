@@ -79,8 +79,10 @@ public sealed interface HostMsg {
     public data class LobbyUpdate(val lobby: Lobby) : HostMsg
 
     /**
-     * The game as this seat may see it. [seq] grows by one with every change, so a client can drop stale views.
-     * [turn] is set while a player's turn clock runs (null for bots, a finished game or a room without a timer).
+     * The game as this seat may see it. [seq] grows by one with every change, so a client can drop stale views. The
+     * host also resends the view with a new [seq] when only the clock changed (a pause, a resume, a clock that stopped).
+     * [turn] is set while a player's turn clock runs (null for bots, a finished game, a room without a timer, or, from
+     * v0.4.4 hosts, while the host is paused).
      */
     @Serializable
     @SerialName("view")
@@ -155,8 +157,10 @@ public object NearbyProtocol {
 }
 
 /**
- * A view with the seq the host gave it. A screen that draws [view] passes [seq] to `move`, so a move picked on a view
- * that has since been replaced gets "Too late" plus the current view, and not the game's own error.
+ * A view with the seq the host gave it. A screen that draws [view] passes [seq] to `move`. When the game refuses the
+ * move and the game has changed since that view, the host answers "Too late" plus the current view instead of the
+ * game's own error (it does not ask why the move failed). A view resent only for the turn clock (a pause, a resume)
+ * has a new [seq] but is not a game change, so it does not make a move late.
  */
 public data class SeqView<V>(val seq: Int, val view: V)
 

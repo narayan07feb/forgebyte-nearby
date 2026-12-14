@@ -125,6 +125,66 @@ class OffTurnBotTest {
         assertEquals(TurnInfo(seat = 0, endsInMs = 5_000), after.to("a").filterIsInstance<HostMsg.View>().last().turn)
     }
 
+    @Test // the turn clock and the bots' plan are two things: when the game has no move for the human, only the clock stops
+    fun givenBotPlanPending_whenTheTurnTimerHasNoMoveForTheHuman_thenOnlyTheClockStopsAndTheCatchStillComes() {
+        val noHumanMove = object : NearbyGame<SnapState, SnapMove, SnapView> by SnapGame() {
+            override fun botMove(state: SnapState, seat: Int): SnapMove? = null
+        }
+        val t = (1L..500L).firstNotNullOf { seed ->
+            val h = Harness(noHumanMove, Harness.config(botDelayMs = 1_000, turnTimeoutMs = 500))
+            h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot()
+            Table(h).also { it.track(h.room.start(seed)) }.takeIf { it.state.hands[0].any(SnapGame::even) }
+        }
+        t.hostOpensSnap() // seat 1's clock ends at 500, the bot's catch is planned for 1 000
+        val stop = t.at(500)
+        assertEquals(1, t.state.turn, "nothing was played for seat 1")
+        assertNull(stop.to("a").filterIsInstance<HostMsg.View>().last().turn, "the stopped clock stayed on screen")
+        assertEquals(1_000L, t.room.nextWakeAt, "the bots' plan was dropped with the clock")
+        val caught = t.at(1_000)
+        assertEquals(listOf(0, 0, 1), t.state.snaps)
+        assertEquals(1, t.state.turn)
+        assertNull(caught.to("a").filterIsInstance<HostMsg.View>().last().turn, "the stopped clock started again")
+        assertEquals(null, t.room.nextWakeAt)
+    }
+
+    @Test // the other way round: a planned bot move the game refuses stops alone, and the human's clock still runs out
+    fun givenHumanClockRunning_whenTheBotsPlannedMoveIsRefused_thenOnlyThePlanGoesAndTheClockStillFires() {
+        val t = refusedCatchTable()
+        t.hostOpensSnap() // the bot's catch is planned for 500, seat 1's clock ends at 1 000
+        t.at(500)
+        assertEquals(listOf(0, 0, 0), t.state.snaps, "the refused catch was played")
+        assertEquals(1_000L, t.room.nextWakeAt, "seat 1's clock went with the refused plan")
+        t.at(1_000)
+        assertEquals(2, t.state.turn, "the timer did not play for seat 1")
+    }
+
+    @Test // a clock that ran out while the host paused is not shown as a 0 s countdown at the resume; the next call plays it
+    fun givenClockRanOutJustBeforeThePause_whenResumed_thenNoZeroCountdownAndTheTimerPlays() {
+        val t = refusedCatchTable()
+        t.hostOpensSnap()
+        t.h.now = 1_001 // the refused catch (500) is handled by this call; seat 1's clock (1 000) is still due
+        t.room.pause()
+        t.h.now = 5_000
+        val resumed = t.track(t.room.resume())
+        assertNull(resumed.to("a").filterIsInstance<HostMsg.View>().last().turn, "a 0 s countdown was sent")
+        t.at(5_000)
+        assertEquals(2, t.state.turn, "the overdue clock did not play for seat 1")
+    }
+
+    /** Bot catch planned at 500 (the game refuses it), seat 1's clock to 1 000 once the host opens the window. */
+    private fun refusedCatchTable(): Table {
+        val inner = SnapGame()
+        val refusesBotSnaps = object : NearbyGame<SnapState, SnapMove, SnapView> by inner {
+            override fun apply(state: SnapState, seat: Int, move: SnapMove) =
+                if (move is SnapMove.Snap && seat == 2) Result.failure(IllegalStateException("No.")) else inner.apply(state, seat, move)
+        }
+        return (1L..500L).firstNotNullOf { seed ->
+            val h = Harness(refusesBotSnaps, Harness.config(botDelayMs = 500, turnTimeoutMs = 1_000))
+            h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot()
+            Table(h).also { it.track(h.room.start(seed)) }.takeIf { it.state.hands[0].any(SnapGame::even) }
+        }
+    }
+
     @Test
     fun givenBotPlanPending_whenTheTurnTimerPlaysForAHuman_thenThePlanIsReplaced() {
         // Seat 1's clock (500) runs out before the bot's planned catch (1 000); its auto-move is an odd card, so the

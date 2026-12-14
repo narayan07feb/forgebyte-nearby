@@ -227,6 +227,61 @@ class LoopbackTest {
         }
     }
 
+    @Test // PR-20 end to end: the joiner's and the host's countdown stop at the pause and come back at the resume
+    fun givenTurnTimer_whenHostPausesAndResumes_thenJoinerAndHostClocksStopThenRestart() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 60_000), scope) // far past the 20 s test limit
+        try {
+            val port = timed.open(bindHost = LOOPBACK) // not under the timeout: a cancelled open() may leave its listener
+            withTimeout(20.seconds) {
+                val c = client()
+                c.join(JoinCode("127.0.0.1", port, Harness.SECRET, timed.fingerprint!!), "Asha")
+                c.status.first { it == ClientStatus.Connected }
+                c.ready(true)
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                c.turnTimer.first { it != null }
+                timed.pause()
+                c.turnTimer.first { it == null }
+                assertEquals(null, timed.turnTimer.value, "the host's own countdown kept running")
+                timed.resume()
+                val back = c.turnTimer.first { it != null }!!
+                assertEquals(0, back.seat)
+                assertTrue(back.remaining > 30.seconds, "the time left was not kept: ${back.remaining}")
+                assertEquals(0, timed.turnTimer.value!!.seat)
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
+    @Test // a dropped link may miss a pause: the joiner shows no countdown until the host's view after the reconnect
+    fun givenTurnTimer_whenJoinerLinkDropsAndComesBack_thenNoCountdownWhileDownThenTheHostsClockAgain() = runBlocking<Unit> {
+        val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 60_000), scope)
+        try {
+            val port = timed.open(bindHost = LOOPBACK)
+            withTimeout(20.seconds) {
+                val c = client()
+                c.join(JoinCode("127.0.0.1", port, Harness.SECRET, timed.fingerprint!!), "Asha")
+                c.status.first { it == ClientStatus.Connected }
+                c.ready(true)
+                timed.canStart.first { it }
+                timed.startGame(seed = 3)
+                c.turnTimer.first { it != null }
+                // Unconfined: each value is recorded on the thread that sets it, so a slow test thread cannot miss the null.
+                val seen = java.util.Collections.synchronizedList(mutableListOf<TurnTimer?>())
+                val rec = launch(Dispatchers.Unconfined) { c.turnTimer.collect { seen += it } }
+                c.dropForTest()
+                // The same seq as before the drop comes back after the reconnect; freshLink lets it in.
+                withTimeout(15.seconds) { while (seen.size < 3) kotlinx.coroutines.delay(20) }
+                rec.cancel()
+                assertEquals(listOf(true, false, true), seen.take(3).map { it != null }, "timer before, while down, after")
+                assertEquals(0, seen[2]!!.seat)
+            }
+        } finally {
+            withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")
+        }
+    }
+
     @Test
     fun givenJoinCode_whenParsed_thenRoundTripsAndJunkIsNull() {
         val code = JoinCode("192.168.1.7", 40123, "abc", "0123456789abcdef")

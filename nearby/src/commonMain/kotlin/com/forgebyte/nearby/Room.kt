@@ -105,6 +105,7 @@ public class Room<S, M, V>(
     private var nextRequest = 1
     private var out = mutableListOf<RoomOutput>()
     private var seq = 0
+    private var gameSeq = 0 // the seq of the last game change; a view resent for the clock alone does not move it
 
     // What is due in a game: the bots' planned move at [botAt] (chosen once, against the current state), and the
     // human [turnSeat]'s deadline. Both can run at once (a bot may plan a catch during a human's turn).
@@ -177,20 +178,38 @@ public class Room<S, M, V>(
     public val isPaused: Boolean get() = pausedAt != null
     private var pausedAt: Long? = null
 
+    /** The room's time: it stands still at the pause, so a clock set while paused starts there and [resume] shifts it. */
+    private fun roomNow() = pausedAt ?: clock()
+
+    /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
+    private fun resendTurnClock() {
+        if (turnDeadline != null) resendViews()
+    }
+
+    private fun resendViews() {
+        seq++
+        seats.indices.forEach(::sendView)
+    }
+
     /**
      * The host's app went to the background or its screen turned off (ceo, 16 Nov 2026): the whole room clock stops.
      * No joiner is freed or put to a bot, no turn runs out, no bot moves and no join request times out while the host
-     * itself is away, and joiners see the host's seat as not connected.
+     * itself is away, and joiners see the host's seat as not connected. Views sent while paused carry no turn clock, so
+     * no screen counts down. A turn, a bot move planned with a bot delay or a join request that starts while paused gets
+     * its full time from the [resume].
      */
     public fun pause(): List<RoomOutput> = step {
         if (isPaused) return@step
         pausedAt = clock()
+        resendTurnClock()
         broadcastLobby()
     }
 
     /**
      * The host is back: the turn deadline, a planned bot move and each join request keep the time they had left, and
-     * every away seat gets a fresh full reconnect window from now. Without a [pause], nothing changes.
+     * every away seat gets a fresh full reconnect window from now. While a turn clock runs, every seat gets its view
+     * again with the time left; a clock already run out gets no countdown, and the next room call plays it. Without a
+     * [pause] it only does what any room call does first: the work already due.
      */
     public fun resume(): List<RoomOutput> = step {
         val at = pausedAt ?: return@step
@@ -201,6 +220,7 @@ public class Room<S, M, V>(
         botAt = botAt?.plus(paused)
         pending.forEach { it.at += paused }
         seats.forEach { if (it.droppedAt != null) it.droppedAt = now }
+        resendTurnClock()
         broadcastLobby()
     }
 
@@ -348,7 +368,7 @@ public class Room<S, M, V>(
             if (pending.size >= config.maxPendingRequests) {
                 return refuse(conn, RefuseReason.TOO_MANY_REQUESTS, "The host has too many requests. Try again soon.")
             }
-            pending += Pending(nextRequest++, conn, cleanName(h.name, seats.size), clock(), checkCodeOf(conn), h.joinId)
+            pending += Pending(nextRequest++, conn, cleanName(h.name, seats.size), roomNow(), checkCodeOf(conn), h.joinId)
             if (h.roomSecret != null) out += RoomOutput.Send(conn, HostMsg.Waiting) // a code joiner expects a seat
             return
         }
@@ -415,7 +435,7 @@ public class Room<S, M, V>(
                 advance(mover = seat)
             },
             onFailure = {
-                if (seenSeq != null && seenSeq < seq) {
+                if (seenSeq != null && seenSeq < gameSeq) {
                     // Legal on the screen the player saw, but someone else moved first: say so and show the table now.
                     reject(seat, TOO_LATE)
                     sendView(seat)
@@ -479,10 +499,15 @@ public class Room<S, M, V>(
      * everyone's view.
      */
     private fun advance(mover: Int? = null) {
-        if (config.botDelayMs == 0L) runBots()
-        schedule(restartClockFor = mover)
+        // The turn may leave the clock's seat and come back within these moves: that is a new turn, with a new clock.
+        var turnLeft = turnAway()
+        if (config.botDelayMs == 0L) runBots { if (!turnLeft) turnLeft = turnAway() }
+        schedule(restartClockFor = mover, turnMoved = turnLeft)
         changed()
     }
+
+    /** Only with a clock to keep, and never asks a finished game whose turn it is. */
+    private fun turnAway() = turnSeat != null && state?.takeUnless(game::isOver)?.let { game.currentSeat(it, seats.size) } != turnSeat
 
     private fun botSeats() = seats.indices.filter { seats[it].kind == SeatKind.BOT }.toSet()
 
@@ -492,7 +517,7 @@ public class Room<S, M, V>(
      * the human whose turn it is keeps their deadline until the turn moves to another seat or they move themselves,
      * so an off-turn bot move (a catch) does not eat or reset their time.
      */
-    private fun schedule(restartClockFor: Int? = null) {
+    private fun schedule(restartClockFor: Int? = null, turnMoved: Boolean = false) {
         plan = null
         botAt = null
         val s = state
@@ -504,7 +529,7 @@ public class Room<S, M, V>(
         val bots = botSeats()
         if (bots.isNotEmpty() && config.botDelayMs > 0) {
             plan = game.nextBotMove(s, bots, seats.size)?.takeIf { it.seat in bots }
-            if (plan != null) botAt = clock() + config.botDelayMs
+            if (plan != null) botAt = roomNow() + config.botDelayMs
         }
         val human = game.currentSeat(s, seats.size)?.takeIf { it in seats.indices && seats[it].kind != SeatKind.BOT }
         when {
@@ -512,9 +537,10 @@ public class Room<S, M, V>(
                 turnSeat = null
                 turnDeadline = null
             }
-            human != turnSeat || turnDeadline == null || restartClockFor == human -> {
+            // Not on a null deadline alone: a clock stopped for want of a move stays stopped until the turn moves on.
+            human != turnSeat || turnMoved || restartClockFor == human -> {
                 turnSeat = human
-                turnDeadline = clock() + config.turnTimeoutMs
+                turnDeadline = roomNow() + config.turnTimeoutMs
             }
         }
     }
@@ -530,17 +556,22 @@ public class Room<S, M, V>(
         if (phase != Phase.PLAYING) return
         val clockDue = turnDeadline?.takeIf { now >= it }
         val botDue = botAt?.takeIf { now >= it }
+        val byClock = clockDue != null && (botDue == null || clockDue <= botDue)
         val (seat, move) = when {
-            clockDue != null && (botDue == null || clockDue <= botDue) -> turnSeat?.let { it to game.botMove(s, it) }
+            byClock -> turnSeat?.let { it to game.botMove(s, it) }
             botDue != null -> plan?.let { it.seat to it.move }
             else -> null
         } ?: return
         val next = move?.let { game.apply(s, seat, it).getOrNull() }
-        if (next == null) { // the game offered nothing playable: stop rather than spin on it
-            trace("room: due move for seat $seat was not playable; stopping the clock")
-            plan = null
-            botAt = null
-            turnDeadline = null
+        if (next == null) { // the game offered nothing playable: stop that one rather than spin on it; the other stays
+            trace("room: due move for seat $seat was not playable; stopping ${if (byClock) "the turn clock" else "the bot plan"}")
+            if (byClock) {
+                turnDeadline = null
+                resendViews() // every screen drops the countdown that will not run out
+            } else {
+                plan = null
+                botAt = null
+            }
             return
         }
         state = next
@@ -548,7 +579,7 @@ public class Room<S, M, V>(
     }
 
     /** No delay: bots play until none wants to, at most [MAX_BOT_STEPS] moves; hitting the cap stops, never throws. */
-    private fun runBots() {
+    private fun runBots(afterEach: () -> Unit) {
         repeat(MAX_BOT_STEPS) {
             val s = state ?: return
             if (game.isOver(s)) return
@@ -556,6 +587,7 @@ public class Room<S, M, V>(
             val next = game.nextBotMove(s, bots, seats.size)?.takeIf { it.seat in bots } ?: return
             state = game.apply(s, next.seat, next.move).getOrNull()
                 ?: return trace("room: bot move for seat ${next.seat} was refused by the game; bots stop")
+            afterEach()
         }
         trace("room: bots made $MAX_BOT_STEPS moves in a row; stopped (a game bug or an endless bot loop)")
     }
@@ -564,6 +596,7 @@ public class Room<S, M, V>(
     private fun changed() {
         val s = state ?: return
         seq++
+        gameSeq = seq
         if (game.isOver(s)) phase = Phase.OVER
         seats.indices.forEach(::sendView)
         broadcastLobby()
@@ -572,7 +605,8 @@ public class Room<S, M, V>(
     private fun sendView(seat: Int) {
         val conn = seats[seat].conn ?: return
         val view = NearbyProtocol.json.encodeToJsonElement(game.viewSerializer, game.viewFor(state ?: return, seat))
-        val turn = turnDeadline?.let { TurnInfo(turnSeat!!, (it - clock()).coerceAtLeast(0)) }
+        // None while paused, and none for a clock already run out (the next room call plays for that seat).
+        val turn = turnDeadline?.takeUnless { isPaused }?.let { it - clock() }?.takeIf { it > 0 }?.let { TurnInfo(turnSeat!!, it) }
         out += RoomOutput.Send(conn, HostMsg.View(seq, view, turn))
     }
 

@@ -183,6 +183,74 @@ class TurnClockTest {
         val obj = json.parseToJsonElement(text) as kotlinx.serialization.json.JsonObject
         assertEquals(OldView(4, JsonPrimitive(7)), json.decodeFromJsonElement(OldView.serializer(), kotlinx.serialization.json.JsonObject(obj - "t")))
     }
+
+    /** Host, joiner "a" (seat 1) and an instant bot (seat 2); seat 1 has the turn and its clock stopped for want of a move. */
+    private fun stoppedClockAtSeat1(): Harness<FakeState, FakeMove, FakeView> {
+        val inner = FakeGame()
+        // Off-turn host moves: "poke" keeps seat 1's turn (the bot then takes it), "give" hands the turn to the bot itself.
+        // The bot (seat 2) gives the turn back to seat 1 at once.
+        val game = object : NearbyGame<FakeState, FakeMove, FakeView> by inner {
+            override fun apply(state: FakeState, seat: Int, move: FakeMove) = when (move.card) {
+                "poke" -> Result.success(state.copy(pile = state.pile + "poke"))
+                "give" -> Result.success(state.copy(pile = state.pile + "give", turn = 2))
+                "take" -> Result.success(state.copy(pile = state.pile + "take", turn = 2))
+                "back" -> Result.success(state.copy(pile = state.pile + "back", turn = 1))
+                else -> inner.apply(state, seat, move)
+            }
+            override fun botMove(state: FakeState, seat: Int): FakeMove? = null // no move for a human whose time runs out
+            override fun currentSeat(state: FakeState, seatCount: Int) = state.turn
+            override fun nextBotMove(state: FakeState, botSeats: Set<Int>, seatCount: Int) = when {
+                state.pile.lastOrNull() == "poke" -> BotMove(2, FakeMove("take"))
+                state.turn == 2 -> BotMove(2, FakeMove("back"))
+                else -> null
+            }
+        }
+        val h = Harness(game, Harness.config(turnTimeoutMs = 1_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.addBot(); h.room.start(seed = 3)
+        h.room.hostMove(FakeMove(h.room.state!!.hands[0].first())) // seat 1's turn, clock to 1 000
+        h.now = 1_000
+        h.room.tick() // no move for seat 1: its clock stops
+        assertNull(h.room.nextWakeAt)
+        h.now = 1_500
+        return h
+    }
+
+    @Test // a stopped clock: when the turn leaves that seat and comes back within instant bot moves, it is a new turn
+    fun givenStoppedClock_whenTheTurnGoesToABotAndStraightBack_thenTheSeatGetsANewClock() {
+        val h = stoppedClockAtSeat1()
+        val out = h.room.hostMove(FakeMove("poke")) // seat 1 keeps the turn; the bot takes it and gives it back
+        assertEquals(listOf("poke", "take", "back"), h.room.state!!.pile.takeLast(3))
+        assertEquals(1, h.room.state!!.turn)
+        assertEquals(2_500L, h.room.nextWakeAt, "the new turn got no clock")
+        assertEquals(TurnInfo(seat = 1, endsInMs = 1_000), out.turn("a"))
+    }
+
+    @Test // the mover's own result can take the turn away, before any bot move: that also makes the return a new turn
+    fun givenStoppedClock_whenTheMoveItselfGivesTheTurnToABotThatGivesItBack_thenTheSeatGetsANewClock() {
+        val h = stoppedClockAtSeat1()
+        val out = h.room.hostMove(FakeMove("give")) // the host's move puts the turn on the bot; the bot gives it back
+        assertEquals(listOf("give", "back"), h.room.state!!.pile.takeLast(2))
+        assertEquals(1, h.room.state!!.turn)
+        assertEquals(2_500L, h.room.nextWakeAt, "the new turn got no clock")
+        assertEquals(TurnInfo(seat = 1, endsInMs = 1_000), out.turn("a"))
+    }
+
+    @Test // a game may refuse to name a seat once it is over: the room must not ask it then
+    fun givenGameWhoseCurrentSeatThrowsWhenOver_whenTheLastMoveIsPlayed_thenTheRoomReachesOver() {
+        val game = object : FakeGame() {
+            override fun currentSeat(state: FakeState, seatCount: Int): Int {
+                check(!isOver(state)) { "currentSeat asked after the game ended" }
+                return state.turn
+            }
+        }
+        val h = Harness(game, Harness.config(turnTimeoutMs = 10_000))
+        h.hello("a"); h.room.onMessage("a", ClientMsg.Ready(true)); h.room.start(seed = 3)
+        while (h.room.phase == Phase.PLAYING) {
+            val s = h.room.state!!
+            if (s.turn == 0) h.room.hostMove(FakeMove(s.hands[0].first())) else h.room.onMessage("a", move(s.hands[1].first()))
+        }
+        assertEquals(Phase.OVER, h.room.phase)
+    }
 }
 
 private fun Harness<FakeState, FakeMove, FakeView>.hostMove(card: String) = room.hostMove(FakeMove(card))
