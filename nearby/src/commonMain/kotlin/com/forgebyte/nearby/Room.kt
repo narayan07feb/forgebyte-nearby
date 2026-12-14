@@ -186,6 +186,9 @@ public class Room<S, M, V>(
         if (turnDeadline != null) resendViews()
     }
 
+    /** Every seat's turn clock again from now, after a [resume] the host applied later than it was called. */
+    internal fun turnClockAgain(): List<RoomOutput> = step { if (!isPaused) resendTurnClock() }
+
     private fun resendViews() {
         seq++
         seats.indices.forEach(::sendView)

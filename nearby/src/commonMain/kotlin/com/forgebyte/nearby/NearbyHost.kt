@@ -49,7 +49,7 @@ public class NearbyHost<S, M, V>(
     /** The host's real time since it was made; tests set their own. */
     internal var elapsed: () -> Long = { started.elapsedNow().inWholeMilliseconds }
     private val away = AwayLog { elapsed() }
-    private var pinned: Long? = null // under the lock: the time of the pause or resume the room is applying
+    private var pinned: Long? = null // under the lock: the time of the room step that runs
     private val checkCodes = mutableMapOf<String, String>() // read by the room under the lock
     private val room = Room(game, config, clock = ::now, checkCodeOf = { checkCodes[it] ?: "" })
     private val lock = Mutex()
@@ -130,7 +130,7 @@ public class NearbyHost<S, M, V>(
         jobs += scope.launch {
             while (isActive) {
                 // While a pause or resume waits for the room, room time stands at it: the next room call applies it.
-                val wait = lock.withLock { room.nextWakeAt?.takeUnless { away.pending }?.minus(now()) } ?: 1_000
+                val wait = lock.withLock { room.nextWakeAt?.takeUnless { away.waiting > 0 }?.minus(now()) } ?: 1_000
                 withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() }
                 act { tick() }
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
@@ -214,9 +214,10 @@ public class NearbyHost<S, M, V>(
      * their seats (no bot), and [resume] gives each of them a fresh reconnect window. The room's clock stops when this
      * is called, before it waits for the room lock, so call it in the lifecycle callback itself, for example
      * `scope.launch(start = CoroutineStart.UNDISPATCHED) { host.pause() }`: a turn, a held seat or a join request that
-     * runs out after that is not played meanwhile; work that ran out before it is played first. Each pause and resume
-     * reaches the room in the order called and at the time called, even when the room lock is busy or the caller is
-     * cancelled meanwhile: the room's time stands at a pause until the room applies it.
+     * runs out after that is not played meanwhile; work that ran out before it is played first. The pause counts from
+     * the moment it is recorded, at once unless a room call is reading the clock at that moment (then just after it).
+     * Each pause and resume reaches the room in that order and at that time, even when the room lock is busy or the
+     * caller is cancelled meanwhile, and every later room call runs after them.
      */
     public suspend fun pause(): Unit = lifecycle(away = true) {}
 
@@ -313,8 +314,9 @@ public class NearbyHost<S, M, V>(
     }
 
 
-    /** Room time: the time of a pause or resume being applied, else the real time up to the first one not applied yet. */
+    /** Room time: the time of the room step that runs, else the real time up to the first change not applied yet. */
     private fun now() = pinned ?: away.read()
+
 
     /** [act], with [beforeLock] (a test hook) as the last step before it waits for the room lock. */
     private suspend fun act(beforeLock: suspend () -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>) {
@@ -323,12 +325,26 @@ public class NearbyHost<S, M, V>(
     }
 
     /**
-     * Runs [call] under the room lock. First, unless [follow] is false (leaving), the pauses and resumes not applied yet,
-     * each at its own time, each step's messages sent before the next.
+     * Runs [call] under the room lock, at a time no waiting pause or resume comes before. First, unless [follow] is false
+     * (leaving), the pauses and resumes not applied yet, each at its own time, each step's messages sent before the next;
+     * after a resume, the turn clocks again from the call's own time.
      */
     private suspend fun act(follow: Boolean = true, call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
-        if (follow) away.drain({ pinned = it }) { send(if (it) room.pause() else room.resume()) }
-        send(room.call())
+        away.follow(if (follow) FOLLOW_ROUNDS else 0) { at, what ->
+            pinned = at
+            try {
+                send(
+                    when (what) {
+                        AwayLog.Step.PAUSE -> room.pause()
+                        AwayLog.Step.RESUME -> room.resume()
+                        AwayLog.Step.CLOCK_AGAIN -> room.turnClockAgain()
+                        AwayLog.Step.CALL -> room.call()
+                    },
+                )
+            } finally {
+                pinned = null
+            }
+        }
         _canStart.value = room.canStart
         _joinRequests.value = room.joinRequests
         wake.trySend(Unit)
@@ -367,5 +383,6 @@ public class NearbyHost<S, M, V>(
         val FLUSH = 1.seconds
         const val MAX_FRAME = 64L * 1024
         const val OUTBOX = 64
+        const val FOLLOW_ROUNDS = 4
     }
 }
