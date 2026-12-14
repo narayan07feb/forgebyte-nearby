@@ -267,11 +267,11 @@ class LoopbackTest {
                 timed.startGame(seed = 3) // seat 0, the host, moves first; its clock ends at room time 10 000
                 timed.turnTimer.first { it != null }
                 t = 4_000
-                val seq = timed.seqView.value!!.seq
                 timed.pause {
                     t = 60_000
                     timed.declineRequest(999, "none") // a room call that takes the lock before the pause does
-                    assertEquals(seq, timed.seqView.value!!.seq, "a room call after the app stopped played the turn")
+                    assertTrue(timed.view.value!!.pile.isEmpty(), "a room call after the app stopped played the turn")
+                    assertEquals(null, timed.turnTimer.value, "that call did not apply the pause first")
                 }
                 assertTrue(timed.view.value!!.pile.isEmpty(), "the host's turn was played after the app stopped")
                 assertEquals(null, timed.turnTimer.value)
@@ -279,8 +279,7 @@ class LoopbackTest {
                 timed.resume()
                 val back = timed.turnTimer.first { it != null }!!
                 assertEquals(0, back.seat)
-                // The countdown runs on the real clock from here: a bound that a slow CI machine cannot break.
-                assertTrue(back.remaining in 1.seconds..6.seconds, "not the 6 s that were left: ${back.remaining}")
+                // The exact time left is checked in AwayLogTest; the countdown here runs on the real clock.
             }
         } finally {
             withTimeoutOrNull(10.seconds) { timed.leave() } ?: error("host.leave() hung > 10 s")

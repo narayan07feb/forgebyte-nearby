@@ -48,7 +48,8 @@ public class NearbyHost<S, M, V>(
     private val started = TimeSource.Monotonic.markNow()
     /** The host's real time since it was made; tests set their own. */
     internal var elapsed: () -> Long = { started.elapsedNow().inWholeMilliseconds }
-    private val away = AwayClock { elapsed() }
+    private val away = AwayLog { elapsed() }
+    private var pinned: Long? = null // under the lock: the time of the pause or resume the room is applying
     private val checkCodes = mutableMapOf<String, String>() // read by the room under the lock
     private val room = Room(game, config, clock = ::now, checkCodeOf = { checkCodes[it] ?: "" })
     private val lock = Mutex()
@@ -128,8 +129,8 @@ public class NearbyHost<S, M, V>(
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
         jobs += scope.launch {
             while (isActive) {
-                // While the clock is frozen nothing comes due; the pause, when it lands, plays what was due at the stop.
-                val wait = lock.withLock { room.nextWakeAt?.takeUnless { away.frozen }?.minus(now()) } ?: 1_000
+                // While a pause or resume waits for the room, room time stands at it: the next room call applies it.
+                val wait = lock.withLock { room.nextWakeAt?.takeUnless { away.pending }?.minus(now()) } ?: 1_000
                 withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() }
                 act { tick() }
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
@@ -213,35 +214,20 @@ public class NearbyHost<S, M, V>(
      * their seats (no bot), and [resume] gives each of them a fresh reconnect window. The room's clock stops when this
      * is called, before it waits for the room lock, so call it in the lifecycle callback itself, for example
      * `scope.launch(start = CoroutineStart.UNDISPATCHED) { host.pause() }`: a turn, a held seat or a join request that
-     * runs out after that is not played meanwhile. Work that ran out before it is played when the pause takes the lock.
-     * Of a quick pause and resume, the last call wins, and the room still sees the pause: views and reconnect windows
-     * are renewed. Once called, the pause or resume is applied to the room even if the caller is cancelled. If the room
-     * was already paused and the app comes back and goes again while the room lock stays busy, that short time in front
-     * is not counted.
+     * runs out after that is not played meanwhile; work that ran out before it is played first. Each pause and resume
+     * reaches the room in the order called and at the time called, even when the room lock is busy or the caller is
+     * cancelled meanwhile: the room's time stands at a pause until the room applies it.
      */
-    public suspend fun pause() {
-        pause { }
-    }
+    public suspend fun pause(): Unit = lifecycle(away = true) {}
 
-    internal suspend fun pause(beforeLock: suspend () -> Unit) {
-        away.freeze()
-        withContext(NonCancellable) { act(beforeLock) { follow() } }
-    }
+    internal suspend fun pause(beforeLock: suspend () -> Unit) = lifecycle(away = true, beforeLock)
 
     /** Call when the host's app is back in front; see [pause]. */
-    public suspend fun resume() {
-        away.thaw()
-        withContext(NonCancellable) { act { follow() } }
-    }
+    public suspend fun resume(): Unit = lifecycle(away = false) {}
 
-    private var seenFreezes = 0 // under the lock: the freezes of the clock the room has paused for
-
-    /** Brings the room to the clock: a pause it has not seen yet first (one already thawed too), then the current state. */
-    private fun Room<S, M, V>.follow(): List<RoomOutput> {
-        val freezes = away.freezes
-        val out = if (freezes != seenFreezes && !isPaused) pause() else emptyList()
-        seenFreezes = freezes
-        return out + if (away.frozen) pause() else resume()
+    private suspend fun lifecycle(away: Boolean, beforeLock: suspend () -> Unit) {
+        this.away.publish(away)
+        withContext(NonCancellable) { act(beforeLock) { tick() } }
     }
 
     /** Ends the room for everyone, then stops the server. */
@@ -254,7 +240,7 @@ public class NearbyHost<S, M, V>(
         try {
             // Waits for an open() still running; one after this binds nothing. Left and closed in one step, with no due
             // game work first: no bot move or deadline runs after the host left, and a game call cannot keep it open.
-            lifeLock.withLock { act { left = true; closeNow() } }
+            lifeLock.withLock { act(follow = false) { left = true; closeNow() } }
             beforeHostLeave()
             jobs.forEach { it.cancel() }
             trace("host: leave: room closed sent (${t0.elapsedNow()})")
@@ -327,8 +313,8 @@ public class NearbyHost<S, M, V>(
     }
 
 
-    /** Room time: it stands still while the host's app is away ([pause]). */
-    private fun now() = away.now()
+    /** Room time: the time of a pause or resume being applied, else the real time up to the first one not applied yet. */
+    private fun now() = pinned ?: away.read()
 
     /** [act], with [beforeLock] (a test hook) as the last step before it waits for the room lock. */
     private suspend fun act(beforeLock: suspend () -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>) {
@@ -336,8 +322,20 @@ public class NearbyHost<S, M, V>(
         act(call)
     }
 
-    private suspend fun act(call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
-        for (out in room.call()) when (out) {
+    /**
+     * Runs [call] under the room lock. First, unless [follow] is false (leaving), the pauses and resumes not applied yet,
+     * each at its own time, each step's messages sent before the next.
+     */
+    private suspend fun act(follow: Boolean = true, call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
+        if (follow) away.drain({ pinned = it }) { send(if (it) room.pause() else room.resume()) }
+        send(room.call())
+        _canStart.value = room.canStart
+        _joinRequests.value = room.joinRequests
+        wake.trySend(Unit)
+    }
+
+    private fun send(outs: List<RoomOutput>) {
+        for (out in outs) when (out) {
             is RoomOutput.Send -> if (out.conn == HOST_CONN) {
                 showOnHost(out.msg)
             } else {
@@ -346,9 +344,6 @@ public class NearbyHost<S, M, V>(
             }
             is RoomOutput.Close -> outboxes.remove(out.conn)?.close()
         }
-        _canStart.value = room.canStart
-        _joinRequests.value = room.joinRequests
-        wake.trySend(Unit)
     }
 
     private fun showOnHost(msg: HostMsg) {
