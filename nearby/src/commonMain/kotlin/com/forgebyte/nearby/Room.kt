@@ -186,7 +186,10 @@ public class Room<S, M, V>(
      */
     internal var liveClock: (() -> Long)? = null
 
-    /** The room's time: it stands still at the pause, so a clock set while paused starts there and [resume] shifts it. */
+    /**
+     * The room's time for what starts now. Without [liveClock] it stands still at the pause, so a clock set while paused
+     * starts there and [resume] shifts it; the host's [liveClock] stands still by itself while the app is away.
+     */
     private fun roomNow() = liveClock?.invoke() ?: pausedAt ?: clock()
 
     /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
@@ -216,7 +219,8 @@ public class Room<S, M, V>(
     /**
      * [pause] as the host applies it: the room is paused even when the work due before the pause throws (a game bug),
      * so later calls do not play deadlines while the app is away. The error goes to the room call that applied the
-     * pause, which may be another caller's; that step's messages are lost, so screens show the pause only at the resume.
+     * pause, which may be another caller's; that step's messages are lost, so screens show the pause with the room's next
+     * message.
      */
     internal fun pauseKept(): List<RoomOutput> = try {
         pause()

@@ -217,7 +217,8 @@ public class NearbyHost<S, M, V>(
      * runs out after that is not played meanwhile; work that ran out before it is played first. The pause counts from
      * the moment it is recorded, at once unless a room call is reading the clock at that moment (then just after it).
      * Each pause and resume reaches the room in that order and at that time, even when the room lock is busy or the
-     * caller is cancelled meanwhile (the next room call applies it then), and every later room call runs after them.
+     * caller is cancelled meanwhile (the room's timer, or the next room call, applies it then), and every later room call
+     * runs after them.
      * When the room lock is free, the room's own step runs right there in the callback, with any game work already due.
      */
     public suspend fun pause(): Unit = lifecycle(away = true) {}
@@ -229,6 +230,7 @@ public class NearbyHost<S, M, V>(
 
     private suspend fun lifecycle(away: Boolean, beforeLock: suspend () -> Unit) {
         this.away.publish(away)
+        wake.trySend(Unit) // if this caller is cancelled before the room lock, the timer applies the change now, not up to a second later
         act(beforeLock) { tick() }
     }
 

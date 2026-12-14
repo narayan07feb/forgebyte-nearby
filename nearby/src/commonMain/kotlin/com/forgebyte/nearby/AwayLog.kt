@@ -12,7 +12,6 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * recorded before a time the room already used.
  *
  * [follow] is how the host runs a room call; [now] and [live] are the room's two clocks while it does.
- * Known limit: no test puts a [publish] between [take]'s read and its store (there is no seam for it).
  */
 @OptIn(ExperimentalAtomicApi::class)
 internal class AwayLog(private val elapsed: () -> Long) {
@@ -24,7 +23,7 @@ internal class AwayLog(private val elapsed: () -> Long) {
     /**
      * The app's last word and the changes not taken yet, as a queue of two stacks, so adding and taking copy nothing:
      * [front] has the oldest on top, [back] the newest, and [front] is null only when the queue is empty. [since] is
-     * the time of the last pause, [gone] all the time between each earlier pause and its resume.
+     * the time of the last change (the pause, while away), [gone] all the time between each earlier pause and its resume.
      */
     private class State(val away: Boolean, val front: Node?, val back: Node?, val size: Int, val since: Long, val gone: Long) {
         fun again() = State(away, front, back, size, since, gone)
@@ -38,9 +37,8 @@ internal class AwayLog(private val elapsed: () -> Long) {
             val s = state.load()
             if (s.away == away) return
             val c = Change(away, elapsed())
-            val since = if (away) c.at else s.since
             val gone = if (away) s.gone else s.gone + c.at - s.since
-            val next = if (s.front == null) State(away, Node(c, null), null, 1, since, gone) else State(away, s.front, Node(c, s.back), s.size + 1, since, gone)
+            val next = if (s.front == null) State(away, Node(c, null), null, 1, c.at, gone) else State(away, s.front, Node(c, s.back), s.size + 1, c.at, gone)
             if (state.compareAndSet(s, next)) return
         }
     }
@@ -49,7 +47,8 @@ internal class AwayLog(private val elapsed: () -> Long) {
      * The room's clock for what a step starts or shows (a new turn's deadline, a countdown): the real time less the
      * away time the room has not applied yet. The room moves its clocks on by each pause's length when it applies the
      * resume, so a turn that starts now ends a full turn time from now, also when a pause or a resume was recorded
-     * while a slow game call ran. While the app is away it stands at the pause.
+     * while a slow game call ran. While the app is away it stands still: at the pause, less any earlier away time the
+     * room has not applied yet.
      */
     fun live(): Long {
         while (true) {

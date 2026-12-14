@@ -1,7 +1,9 @@
 package com.forgebyte.nearby
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
@@ -11,6 +13,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -257,7 +262,7 @@ class LoopbackTest {
     @Test // the room clock stops at the pause call: a room call that takes the lock first, past the deadline, plays nothing
     fun givenTurnClock_whenAnotherRoomCallRunsPastTheDeadlineBeforeThePauseLands_thenNoMoveAndTheTimeLeftComesBack() = runBlocking<Unit> {
         val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
-        val t = java.util.concurrent.atomic.AtomicLong() // the host's real time, moved by hand; the room's timer thread reads it too
+        val t = AtomicLong() // the host's real time, moved by hand; the room's timer thread reads it too
         timed.elapsed = { t.get() }
         try {
             timed.open(bindHost = LOOPBACK)
@@ -289,7 +294,7 @@ class LoopbackTest {
     @Test // a pause and a resume that both wait for the room lock: the room still sees the pause, then the resume
     fun givenAQuickPauseAndResume_whenBothWaitForTheRoomLock_thenTheRoomPausesAndResumesAndResendsTheClock() = runBlocking<Unit> {
         val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 10_000), scope)
-        val t = java.util.concurrent.atomic.AtomicLong()
+        val t = AtomicLong()
         timed.elapsed = { t.get() }
         try {
             timed.open(bindHost = LOOPBACK)
@@ -337,10 +342,10 @@ class LoopbackTest {
             timed.addBot()
             timed.startGame(seed = 3) // the host's turn ends at 10 000
             t = 4_000
-            launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            launch(start = CoroutineStart.UNDISPATCHED) {
                 timed.pause {
-                    kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
-                    kotlinx.coroutines.yield() // throws: this caller never takes the room lock
+                    coroutineContext[Job]!!.cancel()
+                    yield() // throws: this caller never takes the room lock
                 }
             }.join()
             t = 60_000

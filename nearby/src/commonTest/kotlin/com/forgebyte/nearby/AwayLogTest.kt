@@ -8,8 +8,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * The host's pauses and resumes reach the room in order and at the time the app said them (AL-1 to AL-24), however
+ * The host's pauses and resumes reach the room in order and at the time the app said them (AL-1 to AL-25), however
  * late the room lock lets them in. [act] is what NearbyHost does: lock holds, one after the other, until the call ran.
+ * Known limit: no test puts a publish between take()'s read and its store (there is no seam for it).
  */
 class AwayLogTest {
     private var t = 0L // the real time, moved by hand
@@ -110,7 +111,7 @@ class AwayLogTest {
         h.act { tick() }
         assertNotEquals(before, h.room.state)
         assertTrue(h.room.isPaused)
-        t = 100_000; log.publish(away = false) // the next turn began at the pause, not when the room applied it
+        t = 100_000; log.publish(away = false) // with no resume waiting, the next turn began at the pause, not when the room applied it
         assertEquals(TurnInfo(seat = 1, endsInMs = 10_000), h.act { tick() }.turns().last())
     }
 
@@ -193,7 +194,7 @@ class AwayLogTest {
         log3 = log
         val h = harness(FakeGame(), turnTimeoutMs = 10_000, log = log).withA()
         t = 9_950; log.publish(away = true)
-        fun tickOnce() = h.act(log) { if (hookUsed) assertTrue(!isPaused, "the call ran before the resume recorded first"); tick() }
+        fun tickOnce() = h.act(log) { if (hookUsed) assertFalse(isPaused, "the call ran before the resume recorded first"); tick() }
         tickOnce()
         val before = h.room.state
         hook = true // the next claim's clock read records a resume at 20 000
@@ -407,6 +408,20 @@ class AwayLogTest {
         t = 49_999; h.act { tick() }
         assertEquals(before, h.room.state, "the turn lost the time between the resume and its start")
         t = 50_000; h.act { tick() }
+        assertNotEquals(before, h.room.state)
+    }
+
+    @Test // AL-25: a turn started by a pause's due work while a resume already waits has its full time from now
+    fun givenAResumeAlreadyWaiting_whenThePausesDueWorkStartsATurn_thenTheTurnHasItsFullTime() {
+        val h = harness(turnTimeoutMs = 10_000).withA()
+        t = 11_000; log.publish(away = true) // seat 0's turn ran out at 10 000: the pause plays it first
+        t = 12_000; log.publish(away = false)
+        t = 50_000
+        assertEquals(TurnInfo(seat = 1, endsInMs = 10_000), h.act { tick() }.turns().last())
+        val before = h.room.state
+        t = 59_999; h.act { tick() }
+        assertEquals(before, h.room.state, "seat 1's turn was played before its time ran out")
+        t = 60_000; h.act { tick() }
         assertNotEquals(before, h.room.state)
     }
 
