@@ -312,6 +312,56 @@ class LoopbackTest {
         }
     }
 
+    @Test // the host's own wiring of AL-17: a game call slower than the turn time does not eat the turn it starts
+    fun givenNewGameSlowerThanTheTurnTime_whenTheHostStarts_thenTheFirstTurnIsNotPlayedBeforeItsTime() = runBlocking<Unit> {
+        var t = 0L
+        val slow = object : FakeGame() {
+            override fun newGame(seats: Int, seed: Long): FakeState {
+                t += 15_000
+                return super.newGame(seats, seed)
+            }
+        }
+        val timed = NearbyHost(slow, Harness.config(turnTimeoutMs = 10_000), scope) // never opened: no socket, no timer
+        timed.elapsed = { t }
+        try {
+            timed.addBot()
+            timed.startGame(seed = 3) // seat 0, the host, moves first
+            assertEquals(0, timed.turnTimer.value?.seat, "no countdown for the first turn")
+            t += 9_999
+            timed.declineRequest(999, "none") // any room call: it plays what is due first
+            assertTrue(timed.view.value!!.pile.isEmpty(), "the first turn was played before its time ran out")
+            t += 1
+            timed.declineRequest(999, "none")
+            assertTrue(timed.view.value!!.pile.isNotEmpty(), "the first turn was not played when its time ran out")
+        } finally {
+            timed.leave()
+        }
+    }
+
+    @Test // the host's own wiring of AL-13: a game call that throws in the work due before a pause does not lose the pause
+    fun givenTheDueWorkOfAPauseThrows_whenARoomCallRunsLater_thenTheHostIsPausedAndNothingIsPlayed() = runBlocking<Unit> {
+        var t = 0L
+        var bug = false
+        val game = object : FakeGame() {
+            override fun botMove(state: FakeState, seat: Int): FakeMove? = if (bug) error("game bug") else super.botMove(state, seat)
+        }
+        val timed = NearbyHost(game, Harness.config(turnTimeoutMs = 10_000), scope) // never opened: no socket, no timer
+        timed.elapsed = { t }
+        try {
+            timed.addBot()
+            timed.startGame(seed = 3) // the host's turn ends at 10 000
+            bug = true
+            t = 11_000
+            assertTrue(runCatching { timed.pause() }.isFailure, "the game's error did not reach the caller")
+            t = 60_000
+            timed.declineRequest(999, "none") // still armed: a room that was not paused would ask the game again and throw
+            assertTrue(timed.view.value!!.pile.isEmpty())
+        } finally {
+            bug = false
+            timed.leave()
+        }
+    }
+
     @Test // a dropped link may miss a pause: the joiner shows no countdown until the host's view after the reconnect
     fun givenTurnTimer_whenJoinerLinkDropsAndComesBack_thenNoCountdownWhileDownThenTheHostsClockAgain() = runBlocking<Unit> {
         val timed = NearbyHost(FakeGame(), Harness.config(turnTimeoutMs = 60_000), scope)

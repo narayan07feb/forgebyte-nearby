@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -49,9 +50,8 @@ public class NearbyHost<S, M, V>(
     /** The host's real time since it was made; tests set their own. */
     internal var elapsed: () -> Long = { started.elapsedNow().inWholeMilliseconds }
     private val away = AwayLog { elapsed() }
-    private var pinned: Long? = null // under the lock: the time of the room step that runs
     private val checkCodes = mutableMapOf<String, String>() // read by the room under the lock
-    private val room = Room(game, config, clock = ::now, checkCodeOf = { checkCodes[it] ?: "" })
+    private val room = Room(game, config, clock = away::now, checkCodeOf = { checkCodes[it] ?: "" }).also { it.liveClock = away::live }
     private val lock = Mutex()
     private val outboxes = mutableMapOf<String, Channel<String>>()
     private var hostKey: HostKey? = null
@@ -129,8 +129,8 @@ public class NearbyHost<S, M, V>(
         // and early when a room call moved that time sooner (a move with botDelayMs under a second).
         jobs += scope.launch {
             while (isActive) {
-                // While a pause or resume waits for the room, room time stands at it: the next room call applies it.
-                val wait = lock.withLock { room.nextWakeAt?.takeUnless { away.waiting > 0 }?.minus(now()) } ?: 1_000
+                // Only how long to sleep: the tick itself takes its time in act(), after any pause or resume that waits.
+                val wait = lock.withLock { room.nextWakeAt?.let(away::until) } ?: 1_000
                 withTimeoutOrNull(wait.coerceIn(5, 1_000)) { wake.receive() }
                 act { tick() }
                 wake.tryReceive() // this tick's own signal; the next wait is read fresh under the lock
@@ -314,10 +314,6 @@ public class NearbyHost<S, M, V>(
     }
 
 
-    /** Room time: the time of the room step that runs, else the real time up to the first change not applied yet. */
-    private fun now() = pinned ?: away.read()
-
-
     /** [act], with [beforeLock] (a test hook) as the last step before it waits for the room lock. */
     private suspend fun act(beforeLock: suspend () -> Unit, call: Room<S, M, V>.() -> List<RoomOutput>) {
         beforeLock()
@@ -325,29 +321,27 @@ public class NearbyHost<S, M, V>(
     }
 
     /**
-     * Runs [call] under the room lock, at a time no waiting pause or resume comes before. First, unless [follow] is false
-     * (leaving), the pauses and resumes not applied yet, each at its own time, each step's messages sent before the next;
-     * after a resume, the turn clocks again from the call's own time.
+     * Runs [call] under the room lock, after every pause and resume recorded before its time: those go first, in order,
+     * each at its own time, each step's messages sent before the next. One hold of the lock applies a bounded number of
+     * them; with more, this lets go of the lock and comes again, and [call] runs only in a hold where none waits. With
+     * [follow] false (leaving) [call] runs at once.
      */
-    private suspend fun act(follow: Boolean = true, call: Room<S, M, V>.() -> List<RoomOutput>): Unit = lock.withLock {
-        away.follow(if (follow) FOLLOW_ROUNDS else 0) { at, what ->
-            pinned = at
-            try {
-                send(
-                    when (what) {
-                        AwayLog.Step.PAUSE -> room.pause()
-                        AwayLog.Step.RESUME -> room.resume()
-                        AwayLog.Step.CLOCK_AGAIN -> room.turnClockAgain()
-                        AwayLog.Step.CALL -> room.call()
-                    },
-                )
-            } finally {
-                pinned = null
-            }
+    private suspend fun act(follow: Boolean = true, call: Room<S, M, V>.() -> List<RoomOutput>) {
+        while (!lock.withLock { hold(follow, call) }) yield()
+    }
+
+    /** One hold of the room lock for [act]; false when [call] did not run yet. */
+    private fun hold(follow: Boolean, call: Room<S, M, V>.() -> List<RoomOutput>): Boolean {
+        val ran = if (follow) {
+            away.follow({ gone -> send(if (gone) room.pauseKept() else room.resume()) }) { send(room.call()) }
+        } else {
+            send(room.call())
+            true
         }
         _canStart.value = room.canStart
         _joinRequests.value = room.joinRequests
         wake.trySend(Unit)
+        return ran
     }
 
     private fun send(outs: List<RoomOutput>) {
@@ -383,6 +377,5 @@ public class NearbyHost<S, M, V>(
         val FLUSH = 1.seconds
         const val MAX_FRAME = 64L * 1024
         const val OUTBOX = 64
-        const val FOLLOW_ROUNDS = 4
     }
 }
