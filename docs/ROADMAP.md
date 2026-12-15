@@ -26,12 +26,13 @@ ceo picks the order of the open items.
 | v0.4.3 | 2026-11-29 | `leave()` while the link is down ends the client: no reconnect afterwards, own saved seat cleared, `Left` (the host is not told and keeps the seat for its window) |
 | v0.4.4 | 2026-12-14 | Host pause: the turn clock stops on every screen (no `TurnInfo` while paused) and restarts with the time left; a turn, bot move or join request started during a pause gets its full time from the resume; a timed-out player with no move no longer drops the bots' plan |
 | v0.4.5 | 2026-12-14 | Host `pause()` and `resume()` count from the moment the app calls them, also when the room is busy or the caller is cancelled; changes that wait are applied in order, each at its own time |
+| v0.4.6 | 2026-12-15 | A game error in the host's timer (a bot's move, a turn that ran out) or in a pause or resume that waits no longer ends the timer: that call is undone, the error goes to the scope's `CoroutineExceptionHandler` once per kind in a room, and the room plays on after 1 s; a host view that cannot be read is reported, not thrown |
 
 Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `docs/DATA-SAFETY.md`.
 
 ## Open
 
-0. **Device checks for v0.3.10 to v0.4.5 in a game test build** (PRs #62, #63 and #38, merged in #66; #69; #71; #73; #75; #78; #80): Home,
+0. **Device checks for v0.3.10 to v0.4.6 in a game test build** (PRs #62, #63 and #38, merged in #66; #69; #71; #73; #75; #78; #80; #81): Home,
    screen off and link drops on host and joiner both ways, two Android 9 to 13 hosts named `Android.local`, and a
    join approved with `acceptRequest` while the joiner's link drops and comes back. They run in the games'
    integration builds on v0.4.0. Each case needs 10 PASS in a row (30 after any failure) and two clean rounds,
@@ -46,9 +47,11 @@ Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `do
      2026-12-11: reproduced on the Linux test server (forgebyte-1, 2 arm64 cores, JDK 21): main 23bf6f3 fails
      `givenJoinersMidGame_whenHostLeaves_thenLeaveIsQuickEveryTime` 5 of 5 runs, also with that test alone
      ("P1 got no view" after 10 s, while join and key exchange took about 16 ms in its timeline), so not load.
-     Open: find why the first view never comes on Linux. Until then the nearby unit tests on that server are red;
-     same server, same commit: `CutBeforeWelcomeTest` (two retry-before-the-answer tests, "a new id only after a
-     dropped same-code retry: 2 connections") failed in 1 of 3 full runs (flaky, not yet looked at);
+     Closed in v0.4.6 (#81): the test waited for `canStart`, which can still be true for P1 alone before P2's
+     Welcome; it now waits for the full ready lobby. `CutBeforeWelcomeTest` failed
+     on the same server because its relay could still pass the joiner's Close frame to the host socket it keeps open;
+     after the cut the relay now passes nothing more there. On that server, 0cc2b99: all 886 unit tests pass, and both
+     tests 100 of 100 runs;
    - the 267 s leave: `leave()` is bounded by its own steps (flush 1 s, server stop 0.5 + 1 s); measured 1 to 21 ms,
      also under load and with a frozen joiner mid-game. Not reproduced; the test cleanup timeouts cannot cut it since
      v0.4.1 (see `docs/PLAN.md`);
