@@ -48,7 +48,7 @@ Docs: `docs/ADAPTERS.md` (how a game uses the library), `docs/FAKE-PEER.md`, `do
      `givenJoinersMidGame_whenHostLeaves_thenLeaveIsQuickEveryTime` 5 of 5 runs, also with that test alone
      ("P1 got no view" after 10 s, while join and key exchange took about 16 ms in its timeline), so not load.
      Closed in v0.4.6 (#81): the test waited for `canStart`, which can still be true for P1 alone before P2's
-     Welcome, so the game could start without P2; it now waits for the full ready lobby. `CutBeforeWelcomeTest` failed
+     Welcome; it now waits for the full ready lobby. `CutBeforeWelcomeTest` failed
      on the same server because its relay could still pass the joiner's Close frame to the host socket it keeps open;
      after the cut the relay now passes nothing more there. On that server, 0cc2b99: all 886 unit tests pass, and both
      tests 100 of 100 runs;
