@@ -5,6 +5,9 @@ import kotlinx.serialization.KSerializer
 /**
  * The rules a game plugs into a nearby room. The host phone is the referee: it keeps [State], applies every move
  * and sends each seat only [viewFor] that seat, so a joiner never receives another player's hand.
+ *
+ * Never change a [State] or a [Move] in place: [apply] returns a new state. When one of these calls throws, the room goes back to the
+ * state it had before, as if the move was never made.
  */
 public interface NearbyGame<State, Move, SeatView> {
     /** Your game id, e.g. "my-game". A joiner of another game is refused. */

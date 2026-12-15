@@ -479,7 +479,7 @@ class LoopbackTest {
             timed.startGame(seed = 3) // the host's turn ends at 10 000
             bug = true
             t = 11_000
-            assertTrue(runCatching { timed.pause() }.isFailure, "the game's error did not reach the caller")
+            timed.pause() // the error is the timer's to report, not this caller's
             t = 60_000
             timed.declineRequest(999, "none") // still armed: a room that was not paused would ask the game again and throw
             assertTrue(timed.view.value!!.pile.isEmpty())

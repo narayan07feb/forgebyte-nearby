@@ -38,7 +38,8 @@ class LeaveTimingTest {
             }
             fun state() = "lobby ${host.lobby.value.seats.map { "${it.name}:${it.kind}:${it.connected}:${it.ready}" }}, " +
                 "clients ${clients.map { it.status.value }}, timeline $joinLines"
-            withTimeoutOrNull(10.seconds) { host.canStart.first { it } } ?: error("never startable: ${state()}")
+            // Not canStart: the host sends P2's Welcome before canStart follows, so it may still be true for P1 alone.
+            withTimeoutOrNull(10.seconds) { host.lobby.first { l -> l.seats.size == 3 && l.seats.all { it.ready } } } ?: error("never startable: ${state()}")
             host.startGame(seed = 3)
             clients.forEachIndexed { i, c ->
                 withTimeoutOrNull(10.seconds) { c.view.first { v -> v != null } } ?: error("P${i + 1} got no view: ${state()}")

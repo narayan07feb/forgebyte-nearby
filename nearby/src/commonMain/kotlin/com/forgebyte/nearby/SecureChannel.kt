@@ -41,8 +41,11 @@ internal var traceRecorder: ((String) -> Unit)? = null
 internal fun trace(line: String) {
     traceSink?.invoke(line)
     traceRecorder?.invoke(line)
-    NearbyTrace.sink?.invoke(line)
+    runCatching { NearbyTrace.sink?.invoke(line) } // the app's own code: an error in it must not stop the room
 }
+
+/** The class of [e] for a [trace] line, never its message: that may hold a card or a name. */
+internal fun errorName(e: Throwable): String = e::class.simpleName ?: e::class.toString() // null for an anonymous class
 
 /**
  * Opt-in debug lines: connects, key exchange results, drops, retries, leave timing and bot stops. They hold no keys,

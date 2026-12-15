@@ -83,22 +83,31 @@ public class Room<S, M, V>(
     /** The check code of a connection's encrypted channel, shown with its join request. */
     private val checkCodeOf: (conn: String) -> String = { "" },
 ) {
-    private class Seat(var name: String, var kind: SeatKind, var conn: String?) {
-        var token: String? = null
-        var ready = kind != SeatKind.PLAYER
-        var droppedAt: Long? = null
+    private data class Seat(
+        var name: String,
+        var kind: SeatKind,
+        var conn: String?,
+        var token: String? = null,
+        var ready: Boolean = kind != SeatKind.PLAYER,
+        var droppedAt: Long? = null,
         /** A bot plays this seat for a player who dropped past the reconnect window; the token still brings them back. */
-        var takenOver = false
+        var takenOver: Boolean = false,
         /** The joiner's join id, so a retry that never got its Welcome finds this seat again. */
-        var joinId: String? = null
+        var joinId: String? = null,
         /** The token the joiner came back with. Its Welcome can be lost, so this stays good until the joiner speaks. */
-        var heldToken: String? = null
-    }
+        var heldToken: String? = null,
+    )
 
-    private class Pending(val id: Int, var conn: String, val name: String, var at: Long, var checkCode: String, val joinId: String?) {
+    private data class Pending(
+        val id: Int,
+        var conn: String,
+        val name: String,
+        var at: Long,
+        var checkCode: String,
+        val joinId: String?,
         /** Every code this request has shown; a retry must not show one again under the same id. */
-        val shownCodes = mutableSetOf(checkCode)
-    }
+        val shownCodes: MutableSet<String> = mutableSetOf(checkCode),
+    )
 
     private val seats = mutableListOf(Seat(cleanName(config.hostName, 0), SeatKind.HOST, HOST_CONN))
     private val pending = mutableListOf<Pending>()
@@ -171,8 +180,24 @@ public class Room<S, M, V>(
         broadcastLobby()
     }
 
-    /** Call about once a second so dropped seats past the reconnect window are freed or taken over by a bot. */
-    public fun tick(): List<RoomOutput> = step {}
+    /**
+     * Call about once a second so dropped seats past the reconnect window are freed or taken over by a bot. When a game
+     * call in the due work throws, the room stays as it was, the work stays due and the error comes out here.
+     */
+    public fun tick(): List<RoomOutput> {
+        out = mutableListOf()
+        if (phase != Phase.CLOSED) undoOnError(::playDue)?.let { throw it }
+        return out
+    }
+
+    /** [tick] for the host: an error in the due work goes to [afterDueWork] and not to the caller. */
+    internal fun playDueWork(): List<RoomOutput> = step {}
+
+    /** Told what the game threw in a room call's due work ([tick]'s apart), or null once a call stands whose due work went well. */
+    internal var afterDueWork: (Throwable?) -> Unit = {}
+
+    /** Told what the game threw when it could not make the views after a [pause] or [resume], which stands all the same. */
+    internal var onViewError: (Throwable) -> Unit = {}
 
     /** True between [pause] and [resume]. */
     public val isPaused: Boolean get() = pausedAt != null
@@ -192,9 +217,12 @@ public class Room<S, M, V>(
      */
     private fun roomNow() = liveClock?.invoke() ?: pausedAt ?: clock()
 
-    /** Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. */
+    /**
+     * Every seat's view again, so each screen's countdown follows a pause or resume; a client keeps only a newer seq. A
+     * game that cannot make the views does not undo the pause or resume: the countdown follows with the next view.
+     */
     private fun resendTurnClock() {
-        if (turnDeadline != null) resendViews()
+        if (turnDeadline != null) undoOnError(::resendViews)?.let(onViewError)
     }
 
     private fun resendViews() {
@@ -214,18 +242,6 @@ public class Room<S, M, V>(
         pausedAt = clock()
         resendTurnClock()
         broadcastLobby()
-    }
-
-    /**
-     * [pause] as the host applies it: the room is paused even when the work due before the pause throws (a game bug),
-     * so later calls do not play deadlines while the app is away. The error goes to the room call that applied the
-     * pause, which may be another caller's; that step's messages are lost, so screens show the pause with the room's next
-     * message.
-     */
-    internal fun pauseKept(): List<RoomOutput> = try {
-        pause()
-    } finally {
-        if (!isPaused && phase != Phase.CLOSED) pausedAt = clock()
     }
 
     /**
@@ -335,14 +351,59 @@ public class Room<S, M, V>(
         pending.clear()
     }
 
+    /**
+     * One room call: the work already due, then [block]. All or nothing: when a game call in [block] throws, the room is
+     * as it was before the call and the error goes to the caller. An error in the due work is not this caller's: that
+     * work is undone and stays due, and the error goes to [afterDueWork].
+     */
     private inline fun step(block: () -> Unit): List<RoomOutput> {
         out = mutableListOf()
         if (phase != Phase.CLOSED) {
-            expireDropped()
-            fireDue()
-            block()
+            var failed = false
+            undoOnError {
+                undoOnError(::playDue)?.let { failed = true; afterDueWork(it) }
+                block()
+            }?.let { throw it }
+            if (!failed) afterDueWork(null)
         }
         return out
+    }
+
+    private fun playDue() {
+        expireDropped()
+        fireDue()
+    }
+
+    /** Runs [work]. When it throws, puts back the room as it was before and returns the error; null when all went well. */
+    private inline fun undoOnError(work: () -> Unit): Throwable? {
+        val undo = undo()
+        return try {
+            work()
+            null
+        } catch (e: Throwable) {
+            undo()
+            e
+        }
+    }
+
+    /** Keeps the whole room as it is now; the answer puts it back. */
+    private fun undo(): () -> Unit {
+        val seats0 = seats.map { it.copy() }
+        val pending0 = pending.map { it.copy(shownCodes = it.shownCodes.toMutableSet()) }
+        val (nextRequest0, pausedAt0) = nextRequest to pausedAt
+        val (out0, outSize0) = out to out.size
+        val (phase0, state0, plan0) = Triple(phase, state, plan)
+        val (botAt0, turnSeat0, turnDeadline0) = Triple(botAt, turnSeat, turnDeadline)
+        val (seq0, gameSeq0) = seq to gameSeq
+        return {
+            seats.clear(); seats += seats0
+            pending.clear(); pending += pending0
+            nextRequest = nextRequest0; pausedAt = pausedAt0
+            out = out0; out.subList(outSize0, out.size).clear()
+            phase = phase0; state = state0; plan = plan0
+            botAt = botAt0; turnSeat = turnSeat0; turnDeadline = turnDeadline0
+            seq = seq0; gameSeq = gameSeq0
+        }
     }
 
     private fun hello(conn: String, h: ClientMsg.Hello) {
